@@ -1229,7 +1229,7 @@ public:
         setupLabel (targetLabel, "Nivel objetivo");
         setupLabel (fadeLabel,   "Crossfade");
         setupLabel (threshLabel, "Umbral silencio");
-        setupLabel (minSilLabel, T ("Silencio mín."));
+        setupLabel (minSilLabel, T ("Sensibilidad"));
         addAndMakeVisible (wave);
         targetAtt   = std::make_unique<SliderAtt> (proc.apvts, "target",    targetSlider);
         fadeAtt     = std::make_unique<SliderAtt> (proc.apvts, "fade",      fadeSlider);

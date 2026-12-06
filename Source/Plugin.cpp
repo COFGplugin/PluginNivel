@@ -181,6 +181,7 @@ public:
 
         // --- CAPTURA CON REC + ESPACIO estilo Melodyne ---
         // REC arma, ESPACIO (Play) graba, ESPACIO (Stop) pausa sin borrar.
+        // CORREGIDO: posicion ABSOLUTA, respeta silencios y saltos del DAW.
         if (captureArmed.load())
         {
             if (havePos && playing)
@@ -189,16 +190,17 @@ public:
                 {
                     captureStartHost.store (hostPos);
                     hasStart.store (true);
-                    appendOffset.store (0);
                 }
                 if (! capturing.load())
                 {
-                    int64_t currentEnd = captureLen.load();
-                    int64_t hostOffset = hostPos - captureStartHost.load();
-                    appendOffset.store (currentEnd - hostOffset);
+                    // Al reanudar NO pegamos al final.
+                    // Si saltaste 8 compases adelante, esos 8 compases quedan en silencio.
                     capturing.store (true);
                 }
-                int64_t idx = hostPos - captureStartHost.load() + appendOffset.load();
+                // Posicion ABSOLUTA en la captura, no relativa al ultimo audio
+                int64_t idx = hostPos - captureStartHost.load();
+                if (idx < 0)
+                    return;
                 float* cap = capture.data();
                 for (int i = 0; i < n; ++i)
                 {
@@ -297,7 +299,6 @@ public:
         captureLen.store (0);
         hasStart.store (false);
         seqPos.store (0);
-        appendOffset.store (0);
         cuts.clear();
         cutsDirty = false;
         undoStack.clear();
@@ -324,7 +325,6 @@ public:
         captureLen.store (0);
         hasStart.store (false);
         seqPos.store (0);
-        appendOffset.store (0);
         cuts.clear();
         cutsDirty = false;
         undoStack.clear();
@@ -690,7 +690,6 @@ private:
     std::vector<Snapshot> undoStack, redoStack;
     std::atomic<bool>     capturing { false };
     std::atomic<bool>     captureArmed { false };
-    std::atomic<int64_t>  appendOffset { 0 };
     std::atomic<bool>     bufferValid { false };
     std::atomic<bool>     analyzed { false };
     std::atomic<bool>     hasStart { false };
@@ -1229,7 +1228,7 @@ public:
         setupLabel (targetLabel, "Nivel objetivo");
         setupLabel (fadeLabel,   "Crossfade");
         setupLabel (threshLabel, "Umbral silencio");
-        setupLabel (minSilLabel, T ("Sensibilidad"));
+        setupLabel (minSilLabel, T ("Silencio mín."));
         addAndMakeVisible (wave);
         targetAtt   = std::make_unique<SliderAtt> (proc.apvts, "target",    targetSlider);
         fadeAtt     = std::make_unique<SliderAtt> (proc.apvts, "fade",      fadeSlider);

@@ -14,18 +14,16 @@
 
 namespace
 {
-    // Capacidad fija del buffer de captura (muestras). 300 s a 48 kHz.
     constexpr int64_t kMaxCaptureSamples = 48000LL * 300LL;
     constexpr int     kMaxSections       = 1024;
     constexpr int     kMaxUndoSteps      = 100;
-    constexpr float   kSilenceFloor      = 1.0e-4f;   // -80 dBFS: por debajo no se toca
+    constexpr float   kSilenceFloor      = 1.0e-4f;
     constexpr int64_t kNoPlayhead        = std::numeric_limits<int64_t>::min();
     constexpr int     kRulerH            = 18;
     constexpr int     kScrollH           = 14;
 
     juce::String T (const char* utf8) { return juce::String::fromUTF8 (utf8); }
 
-    // m:ss.mmm (decimals = 0..3)
     juce::String formatTime (double sec, int decimals)
     {
         if (sec < 0.0) sec = 0.0;
@@ -36,7 +34,6 @@ namespace
         return juce::String (m) + ":" + ss;
     }
 
-    //==========================================================================
     struct GainMap
     {
         int     count  = 0;
@@ -46,27 +43,20 @@ namespace
         float   gain[kMaxSections]  {};
     };
 
-    // Ganancia lineal en la muestra t (relativa al inicio de la captura).
-    // Constante dentro de cada seccion; rampa lineal de 'fade' muestras
-    // centrada en cada corte.
     inline float gainAt (const GainMap& m, int64_t t, int64_t fade) noexcept
     {
         if (m.count <= 0 || t < 0 || t >= m.length)
             return 1.0f;
-
         int lo = 0, hi = m.count - 1;
         while (lo < hi)
         {
             const int mid = (lo + hi + 1) / 2;
             if (m.start[mid] <= t) lo = mid; else hi = mid - 1;
         }
-
         const float g = m.gain[lo];
-
         if (fade > 1)
         {
             const int64_t half = fade / 2;
-
             if (lo > 0)
             {
                 const int64_t d = t - (m.start[lo] - half);
@@ -77,7 +67,6 @@ namespace
                     return gp + (g - gp) * f;
                 }
             }
-
             if (lo + 1 < m.count)
             {
                 const int64_t d = t - (m.start[lo + 1] - half);
@@ -93,7 +82,6 @@ namespace
     }
 }
 
-//==============================================================================
 class NivelPluginEditor;
 
 class NivelPluginProcessor : public juce::AudioProcessor
@@ -106,7 +94,6 @@ public:
           apvts (*this, nullptr, "STATE", createLayout())
     {
         capture.assign ((size_t) kMaxCaptureSamples, 0.0f);
-
         targetParam    = apvts.getRawParameterValue ("target");
         fadeParam      = apvts.getRawParameterValue ("fade");
         zeroCrossParam = apvts.getRawParameterValue ("zerocross");
@@ -116,45 +103,35 @@ public:
         autoStopParam  = apvts.getRawParameterValue ("autostop");
     }
 
-    //==========================================================================
     static juce::AudioProcessorValueTreeState::ParameterLayout createLayout()
     {
         using namespace juce;
         AudioProcessorValueTreeState::ParameterLayout layout;
-
         layout.add (std::make_unique<AudioParameterFloat> (
             ParameterID { "target", 1 }, "Nivel Objetivo",
             NormalisableRange<float> (-60.0f, 0.0f, 0.1f), -18.0f,
             AudioParameterFloatAttributes().withLabel ("dBFS")));
-
         layout.add (std::make_unique<AudioParameterFloat> (
             ParameterID { "fade", 1 }, "Crossfade",
             NormalisableRange<float> (0.0f, 5.0f, 0.1f), 5.0f,
             AudioParameterFloatAttributes().withLabel ("ms")));
-
         layout.add (std::make_unique<AudioParameterBool> (
             ParameterID { "zerocross", 1 }, "Cortes en cruce por cero", true));
-
         layout.add (std::make_unique<AudioParameterFloat> (
             ParameterID { "silthresh", 1 }, "Umbral de silencio",
             NormalisableRange<float> (-90.0f, -10.0f, 1.0f), -40.0f,
             AudioParameterFloatAttributes().withLabel ("dBFS")));
-
         layout.add (std::make_unique<AudioParameterFloat> (
             ParameterID { "minsil", 1 }, "Silencio minimo",
             NormalisableRange<float> (20.0f, 1000.0f, 10.0f), 150.0f,
             AudioParameterFloatAttributes().withLabel ("ms")));
-
         layout.add (std::make_unique<AudioParameterBool> (
             ParameterID { "apply", 1 }, "Aplicar ganancia", true));
-
         layout.add (std::make_unique<AudioParameterBool> (
             ParameterID { "autostop", 1 }, "Detener captura al parar", true));
-
         return layout;
     }
 
-    //==========================================================================
     void prepareToPlay (double sampleRate, int) override
     {
         currentSR.store (sampleRate);
@@ -171,24 +148,18 @@ public:
             && l.getMainOutputChannelSet() == juce::AudioChannelSet::mono();
     }
 
-    //==========================================================================
     void processBlock (juce::AudioBuffer<float>& buffer, juce::MidiBuffer&) override
     {
         juce::ScopedNoDenormals noDenormals;
-
         const int n = buffer.getNumSamples();
         if (buffer.getNumChannels() < 1 || n <= 0)
             return;
-
         for (int ch = 1; ch < buffer.getNumChannels(); ++ch)
             buffer.clear (ch, 0, n);
-
         float* data = buffer.getWritePointer (0);
 
-        // --- posicion del host ---
         int64_t hostPos = 0;
         bool havePos = false, playing = false;
-
         if (auto* ph = getPlayHead())
         {
             const auto infoOpt = ph->getPosition();
@@ -204,45 +175,30 @@ public:
                 }
             }
         }
-
         hostPlaying.store (playing);
         playheadIdx.store ((havePos && hasStart.load()) ? hostPos - captureStartHost.load()
                                                         : kNoPlayhead);
 
-        // --- CAPTURA (el audio pasa sin modificar) ---
-        if (capturing.load())
+        // --- CAPTURA CON REC + ESPACIO estilo Melodyne ---
+        // REC arma, ESPACIO (Play) graba, ESPACIO (Stop) pausa sin borrar.
+        if (captureArmed.load())
         {
-            int64_t idx = 0;
-            bool canWrite = false;
-
-            if (havePos)
+            if (havePos && playing)
             {
-                if (playing)
+                if (! hasStart.load())
                 {
-                    if (! hasStart.load())
-                    {
-                        captureStartHost.store (hostPos);
-                        hasStart.store (true);
-                    }
-                    idx = hostPos - captureStartHost.load();
-                    canWrite = true;
+                    captureStartHost.store (hostPos);
+                    hasStart.store (true);
+                    appendOffset.store (0);
                 }
-                else if (hasStart.load() && autoStopParam->load() > 0.5f)
+                if (! capturing.load())
                 {
-                    // el host paro: termina la captura
-                    capturing.store (false);
-                    ++revision;
+                    int64_t currentEnd = captureLen.load();
+                    int64_t hostOffset = hostPos - captureStartHost.load();
+                    appendOffset.store (currentEnd - hostOffset);
+                    capturing.store (true);
                 }
-            }
-            else
-            {
-                idx = seqPos.load();
-                seqPos.store (idx + n);
-                canWrite = true;
-            }
-
-            if (canWrite)
-            {
+                int64_t idx = hostPos - captureStartHost.load() + appendOffset.load();
                 float* cap = capture.data();
                 for (int i = 0; i < n; ++i)
                 {
@@ -250,23 +206,50 @@ public:
                     if (j >= 0 && j < kMaxCaptureSamples)
                         cap[j] = data[i];
                 }
-
                 const int64_t end = std::min<int64_t> (idx + n, kMaxCaptureSamples);
                 if (end > captureLen.load())
                     captureLen.store (end);
-
                 if (idx + n >= kMaxCaptureSamples)
+                {
                     capturing.store (false);
+                    captureArmed.store (false);
+                }
+                return;
+            }
+            else if (havePos && ! playing && capturing.load() && autoStopParam->load() > 0.5f)
+            {
+                // Paraste con ESPACIO: pausa, NO borra, queda esperando el proximo REC
+                capturing.store (false);
+                captureArmed.store (false);
+                ++revision;
+                return;
+            }
+            else if (! havePos)
+            {
+                // Sin playhead: modo secuencial simple
+                int64_t idx = seqPos.load();
+                seqPos.store (idx + n);
+                float* cap = capture.data();
+                for (int i = 0; i < n; ++i)
+                {
+                    const int64_t j = idx + i;
+                    if (j >= 0 && j < kMaxCaptureSamples)
+                        cap[j] = data[i];
+                }
+                const int64_t end = std::min<int64_t> (idx + n, kMaxCaptureSamples);
+                if (end > captureLen.load())
+                    captureLen.store (end);
+                capturing.store (true);
+                return;
             }
             return;
         }
 
-        // --- REPRODUCCION: solo multiplicacion por ganancia ---
+        // --- REPRODUCCION ---
         if (applyParam->load() < 0.5f)
             return;
         if (! havePos || ! playing || ! hasStart.load())
             return;
-
         const uint32_t v = mapVersion.load (std::memory_order_acquire);
         if (v != cachedVersion)
         {
@@ -277,41 +260,44 @@ public:
                 cachedVersion = v;
             }
         }
-
         if (cachedMap.count <= 0)
             return;
-
         const int64_t base = hostPos - captureStartHost.load();
         if (base + n <= 0 || base >= cachedMap.length)
             return;
-
         const int64_t fade = std::min<int64_t> (
             cachedMap.minLen,
             (int64_t) std::llround ((double) fadeParam->load() * 0.001 * currentSR.load()));
-
         const bool useBuffer = bufferValid.load();
         const float* cap = capture.data();
-
         for (int i = 0; i < n; ++i)
         {
             const int64_t j = base + i;
             const float g = gainAt (cachedMap, j, fade);
-
             if (useBuffer && j >= 0 && j < cachedMap.length)
-                data[i] = cap[j] * g;     // reproduce lo capturado
+                data[i] = cap[j] * g;
             else
-                data[i] *= g;             // fuera de la captura / audio no guardado
+                data[i] *= g;
         }
     }
 
-    //==========================================================================
-    // Acciones de la GUI (hilo de mensajes)
+    // === ACCIONES GUI ===
+    // UN SOLO BOTON REC: primera vez borra y arma, las demas veces SOLO arma para continuar sin borrar
     void startCapture()
     {
+        if (bufferValid.load() && captureLen.load() > 0)
+        {
+            capturing.store (false);
+            captureArmed.store (true);
+            ++revision;
+            return;
+        }
         capturing.store (false);
+        captureArmed.store (false);
         captureLen.store (0);
         hasStart.store (false);
         seqPos.store (0);
+        appendOffset.store (0);
         cuts.clear();
         cutsDirty = false;
         undoStack.clear();
@@ -321,21 +307,24 @@ public:
         captureSR.store (currentSR.load());
         bufferValid.store (true);
         ++revision;
-        capturing.store (true);
+        captureArmed.store (true);
     }
 
     void stopCapture()
     {
         capturing.store (false);
+        captureArmed.store (false);
         ++revision;
     }
 
     void clearAll()
     {
         capturing.store (false);
+        captureArmed.store (false);
         captureLen.store (0);
         hasStart.store (false);
         seqPos.store (0);
+        appendOffset.store (0);
         cuts.clear();
         cutsDirty = false;
         undoStack.clear();
@@ -351,45 +340,34 @@ public:
     {
         if (! bufferValid.load())
             return false;
-
         stopCapture();
         const int64_t len = captureLen.load();
         if (len <= 0)
             return false;
-
         pushUndo();
-
         if (zeroCrossParam->load() > 0.5f)
             for (auto& c : cuts)
                 c = snapToZeroCrossing (c);
-
         normaliseCuts (len);
-
         std::vector<int64_t> b;
         b.push_back (0);
         b.insert (b.end(), cuts.begin(), cuts.end());
         b.push_back (len);
-
         GainMap m;
         m.length = len;
         m.count  = (int) b.size() - 1;
         m.minLen = len;
-
         const double targetLin = juce::Decibels::decibelsToGain ((double) targetParam->load());
-
         for (int k = 0; k < m.count; ++k)
         {
             const int64_t s = b[(size_t) k], e = b[(size_t) k + 1];
-
-            float peak = 0.0f;                       // pico maximo absoluto
+            float peak = 0.0f;
             for (int64_t j = s; j < e; ++j)
                 peak = std::max (peak, std::abs (capture[(size_t) j]));
-
             m.start[k] = s;
             m.gain[k]  = (peak > kSilenceFloor) ? (float) (targetLin / (double) peak) : 1.0f;
             m.minLen   = std::min (m.minLen, e - s);
         }
-
         setGainMap (m, true);
         cutsDirty = false;
         ++revision;
@@ -400,7 +378,6 @@ public:
     {
         if (! bufferValid.load())
             return;
-
         stopCapture();
         const int64_t len = captureLen.load();
         const double  sr  = currentSR.load();
@@ -408,12 +385,9 @@ public:
         const int64_t hop = std::max<int64_t> (8, win / 2);
         if (len < win * 4)
             return;
-
         pushUndo();
-
         const float thr = (float) juce::Decibels::decibelsToGain ((double) threshParam->load());
         const int minRun = std::max (1, (int) std::llround ((double) minSilParam->load() * 0.001 * sr / (double) hop));
-
         std::vector<float> env;
         env.reserve ((size_t) (len / hop) + 1);
         for (int64_t p = 0; p + win <= len; p += hop)
@@ -426,7 +400,6 @@ public:
             }
             env.push_back ((float) std::sqrt (acc / (double) win));
         }
-
         std::vector<int64_t> found;
         int runStart = -1;
         for (size_t i = 0; i <= env.size(); ++i)
@@ -445,12 +418,10 @@ public:
                 runStart = -1;
             }
         }
-
         cuts = std::move (found);
         if (zeroCrossParam->load() > 0.5f)
             for (auto& c : cuts)
                 c = snapToZeroCrossing (c);
-
         normaliseCuts (len);
         cutsDirty = true;
         ++revision;
@@ -478,7 +449,6 @@ public:
         ++revision;
     }
 
-    // Llamar una vez al empezar a arrastrar un corte (guarda un paso de deshacer)
     void beginEdit() { pushUndo(); }
 
     void moveCut (int i, int64_t pos)
@@ -513,8 +483,6 @@ public:
         return zeroCrossParam->load() > 0.5f ? snapToZeroCrossing (pos) : pos;
     }
 
-    //==========================================================================
-    // Deshacer / rehacer (cortes y analisis; la captura de audio no se deshace)
     bool canUndo() const noexcept { return ! undoStack.empty(); }
     bool canRedo() const noexcept { return ! redoStack.empty(); }
 
@@ -538,11 +506,10 @@ public:
         restoreSnapshot (s);
     }
 
-    //==========================================================================
-    // Acceso de solo lectura para la GUI
     const std::vector<float>& getCapture() const noexcept { return capture; }
     int64_t  getCaptureLength() const noexcept { return captureLen.load(); }
     bool     isCapturing()      const noexcept { return capturing.load(); }
+    bool     isArmed()          const noexcept { return captureArmed.load(); }
     bool     isBufferValid()    const noexcept { return bufferValid.load(); }
     bool     isAnalyzed()       const noexcept { return analyzed.load(); }
     bool     areCutsDirty()     const noexcept { return cutsDirty; }
@@ -561,27 +528,22 @@ public:
         return sharedMap;
     }
 
-    //==========================================================================
     juce::AudioProcessorEditor* createEditor() override;
     bool hasEditor() const override { return true; }
-
     const juce::String getName() const override { return "NivelPlugin"; }
     bool acceptsMidi() const override  { return false; }
     bool producesMidi() const override { return false; }
     bool isMidiEffect() const override { return false; }
     double getTailLengthSeconds() const override { return 0.0; }
-
     int getNumPrograms() override { return 1; }
     int getCurrentProgram() override { return 0; }
     void setCurrentProgram (int) override {}
     const juce::String getProgramName (int) override { return {}; }
     void changeProgramName (int, const juce::String&) override {}
 
-    //==========================================================================
     void getStateInformation (juce::MemoryBlock& dest) override
     {
         auto state = apvts.copyState();
-
         if (analyzed.load())
         {
             const auto m = getGainMapCopy();
@@ -589,13 +551,11 @@ public:
             for (int k = 0; k < m.count; ++k)
                 s << juce::String ((juce::int64) m.start[k]) << ":"
                   << juce::String ((double) m.gain[k], 9) << ";";
-
             state.setProperty ("gmap",   s, nullptr);
             state.setProperty ("glen",   (juce::int64) m.length, nullptr);
             state.setProperty ("cstart", (juce::int64) captureStartHost.load(), nullptr);
             state.setProperty ("csr",    captureSR.load(), nullptr);
         }
-
         if (auto xml = state.createXml())
             copyXmlToBinary (*xml, dest);
     }
@@ -605,17 +565,13 @@ public:
         std::unique_ptr<juce::XmlElement> xml (getXmlFromBinary (data, size));
         if (xml == nullptr || ! xml->hasTagName (apvts.state.getType()))
             return;
-
         const auto vt = juce::ValueTree::fromXml (*xml);
         apvts.replaceState (vt);
-
         const juce::String s = vt.getProperty ("gmap").toString();
         if (s.isEmpty())
             return;
-
         GainMap m;
         m.length = (int64_t) (juce::int64) vt.getProperty ("glen", 0);
-
         for (const auto& tok : juce::StringArray::fromTokens (s, ";", ""))
         {
             const auto kv = juce::StringArray::fromTokens (tok, ":", "");
@@ -626,28 +582,24 @@ public:
                 ++m.count;
             }
         }
-
         if (m.count <= 0 || m.length <= 0)
             return;
-
         m.minLen = m.length;
         for (int k = 0; k < m.count; ++k)
         {
             const int64_t e = (k + 1 < m.count) ? m.start[k + 1] : m.length;
             m.minLen = std::min (m.minLen, e - m.start[k]);
         }
-
         capturing.store (false);
+        captureArmed.store (false);
         captureLen.store (m.length);
         captureStartHost.store ((int64_t) (juce::int64) vt.getProperty ("cstart", 0));
         hasStart.store (true);
         captureSR.store ((double) vt.getProperty ("csr", 0.0));
-        bufferValid.store (false);   // el audio original no se guarda en el proyecto
-
+        bufferValid.store (false);
         cuts.clear();
         for (int k = 1; k < m.count; ++k)
             cuts.push_back (m.start[k]);
-
         undoStack.clear();
         redoStack.clear();
         setGainMap (m, true);
@@ -665,7 +617,6 @@ private:
         bool analyzed = false;
         bool dirty = false;
     };
-
     Snapshot makeSnapshot() const
     {
         Snapshot s;
@@ -675,7 +626,6 @@ private:
         s.dirty    = cutsDirty;
         return s;
     }
-
     void pushUndo()
     {
         undoStack.push_back (makeSnapshot());
@@ -683,7 +633,6 @@ private:
             undoStack.erase (undoStack.begin());
         redoStack.clear();
     }
-
     void restoreSnapshot (const Snapshot& s)
     {
         cuts = s.cuts;
@@ -691,7 +640,6 @@ private:
         cutsDirty = s.dirty;
         ++revision;
     }
-
     void setGainMap (const GainMap& m, bool isAnalyzed)
     {
         {
@@ -701,20 +649,17 @@ private:
         }
         analyzed.store (isAnalyzed);
     }
-
     int64_t snapToZeroCrossing (int64_t idx) const
     {
         const int64_t len = captureLen.load();
         const int64_t win = std::max<int64_t> (1, (int64_t) (0.010 * currentSR.load()));
         const float* c = capture.data();
-
         auto crosses = [c, len] (int64_t i)
         {
             if (i < 0 || i + 1 >= len)
                 return false;
             return (c[i] <= 0.0f && c[i + 1] > 0.0f) || (c[i] >= 0.0f && c[i + 1] < 0.0f);
         };
-
         for (int64_t d = 0; d <= win; ++d)
         {
             if (crosses (idx + d)) return idx + d + 1;
@@ -722,12 +667,10 @@ private:
         }
         return idx;
     }
-
     void normaliseCuts (int64_t len)
     {
         const int64_t minGap = std::max<int64_t> (1, (int64_t) (0.010 * currentSR.load()));
         std::sort (cuts.begin(), cuts.end());
-
         std::vector<int64_t> out;
         int64_t last = 0;
         for (const auto c : cuts)
@@ -741,14 +684,13 @@ private:
         cuts = std::move (out);
     }
 
-    //==========================================================================
     std::vector<float> capture;
-    std::vector<int64_t> cuts;      // cortes interiores (solo hilo de mensajes)
+    std::vector<int64_t> cuts;
     bool cutsDirty = false;
-
-    std::vector<Snapshot> undoStack, redoStack;   // solo hilo de mensajes
-
+    std::vector<Snapshot> undoStack, redoStack;
     std::atomic<bool>     capturing { false };
+    std::atomic<bool>     captureArmed { false };
+    std::atomic<int64_t>  appendOffset { 0 };
     std::atomic<bool>     bufferValid { false };
     std::atomic<bool>     analyzed { false };
     std::atomic<bool>     hasStart { false };
@@ -761,12 +703,10 @@ private:
     std::atomic<double>   captureSR { 0.0 };
     std::atomic<uint32_t> revision { 0 };
     std::atomic<uint32_t> mapVersion { 0 };
-
     mutable juce::SpinLock mapLock;
     GainMap sharedMap;
-    GainMap cachedMap;              // copia usada solo por el hilo de audio
+    GainMap cachedMap;
     uint32_t cachedVersion = 0;
-
     std::atomic<float>* targetParam    = nullptr;
     std::atomic<float>* fadeParam      = nullptr;
     std::atomic<float>* zeroCrossParam = nullptr;
@@ -774,7 +714,6 @@ private:
     std::atomic<float>* minSilParam    = nullptr;
     std::atomic<float>* applyParam     = nullptr;
     std::atomic<float>* autoStopParam  = nullptr;
-
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (NivelPluginProcessor)
 };
 
@@ -787,24 +726,18 @@ public:
     explicit WaveformView (NivelPluginProcessor& p) : proc (p)
     {
         viewSpan = proc.getSampleRate() * 2.0;
-
         addAndMakeVisible (scrollBar);
         scrollBar.setAutoHide (false);
         scrollBar.addListener (this);
-
         startTimerHz (30);
     }
-
     ~WaveformView() override
     {
         stopTimer();
         scrollBar.removeListener (this);
     }
-
-    // Zoom horizontal (eje X)
     void zoomIn()  { zoomBy (0.5, viewStart + viewSpan * 0.5); }
     void zoomOut() { zoomBy (2.0, viewStart + viewSpan * 0.5); }
-
     void fitView()
     {
         autoFit   = true;
@@ -813,29 +746,21 @@ public:
         cacheDirty = true;
         updateScrollBar();
     }
-
     void setFollow (bool f) { follow = f; }
-
-    //==========================================================================
     void paint (juce::Graphics& g) override
     {
         g.fillAll (juce::Colour (0xff15181c));
-
         auto bounds = getLocalBounds();
         const auto ruler = bounds.removeFromTop (kRulerH);
         bounds.removeFromBottom (kScrollH);
         const auto area = bounds;
-
         drawRuler (g, ruler);
-
         g.setColour (juce::Colour (0xff1b1f25));
         g.fillRect (area);
         g.setColour (juce::Colour (0xff2c323b));
         g.drawHorizontalLine (area.getCentreY(), 0.0f, (float) area.getWidth());
-
         const int64_t len = proc.getCaptureLength();
         const bool valid  = proc.isBufferValid();
-
         if (len > 0 && valid && area.getWidth() > 0 && area.getHeight() > 0)
         {
             if (cacheDirty || cache.getWidth() != area.getWidth() || cache.getHeight() != area.getHeight())
@@ -853,19 +778,15 @@ public:
                 g.drawText (T ("Audio original no guardado en el proyecto: se conservan cortes y ganancias"),
                             area, juce::Justification::centred);
         }
-
         if (len > 0)
         {
             const auto cutsCopy = proc.getCuts();
             const bool showGains = proc.isAnalyzed() && ! proc.areCutsDirty();
             const auto map = proc.getGainMapCopy();
-
             std::vector<int64_t> b;
             b.push_back (0);
             b.insert (b.end(), cutsCopy.begin(), cutsCopy.end());
             b.push_back (len);
-
-            // etiquetas de ganancia por seccion
             if (showGains && map.count == (int) b.size() - 1)
             {
                 g.setFont (12.0f);
@@ -882,16 +803,12 @@ public:
                                 juce::Justification::centredLeft, false);
                 }
             }
-
-            // fin de la captura
             const float xEnd = sampleToX ((double) len);
             if (xEnd >= 0.0f && xEnd <= (float) getWidth())
             {
                 g.setColour (juce::Colour (0xff4a5360));
                 g.drawVerticalLine ((int) xEnd, (float) area.getY(), (float) area.getBottom());
             }
-
-            // cortes
             for (const auto c : cutsCopy)
             {
                 const float x = sampleToX ((double) c);
@@ -904,8 +821,6 @@ public:
                                  x, (float) area.getY() + 8.0f);
                 g.fillPath (tri);
             }
-
-            // cursor (se pone haciendo clic en la regla de tiempo)
             if (cursorIdx >= 0)
             {
                 const float x = sampleToX ((double) cursorIdx);
@@ -920,8 +835,6 @@ public:
                 }
             }
         }
-
-        // playhead del host
         const int64_t ph = proc.getPlayheadIndex();
         if (ph != kNoPlayhead)
         {
@@ -932,8 +845,6 @@ public:
                 g.fillRect (x - 0.5f, (float) area.getY(), 1.5f, (float) area.getHeight());
             }
         }
-
-        // estado
         juce::String status;
         const double sr = std::max (1.0, proc.getSampleRate());
         if (proc.isCapturing())
@@ -944,21 +855,18 @@ public:
                    + T (" secciones  |  ");
             status += proc.areCutsDirty() ? T ("cortes sin analizar")
                                           : (proc.isAnalyzed() ? T ("analizado") : T ("sin analizar"));
-
             if (cursorIdx >= 0)
             {
                 const double off = proc.isHostStartKnown() ? (double) proc.getCaptureStartHost() / sr : 0.0;
                 status += "  |  Cursor: " + formatTime (off + (double) cursorIdx / sr, 3);
             }
         }
-
         auto tmp = area;
         const auto statusR = tmp.removeFromBottom (18).reduced (6, 0);
         g.setColour (proc.isCapturing() ? juce::Colour (0xffff5c5c) : juce::Colour (0xff9aa4b1));
         g.setFont (12.0f);
         g.drawText (status, statusR, juce::Justification::centredRight, false);
     }
-
     void resized() override
     {
         auto b = getLocalBounds();
@@ -966,25 +874,20 @@ public:
         cacheDirty = true;
         updateScrollBar();
     }
-
-    //==========================================================================
     void mouseDown (const juce::MouseEvent& e) override
     {
         lastDragX = e.x;
         dragCut = -1;
         dragPushed = false;
         draggingCursor = false;
-
         if (proc.getCaptureLength() <= 0 || ! proc.isBufferValid())
             return;
-
         if (e.y < kRulerH && ! e.mods.isPopupMenu())
         {
             draggingCursor = true;
             setCursorFromX ((float) e.x);
             return;
         }
-
         const int k = findCutNear ((float) e.x);
         if (e.mods.isPopupMenu())
         {
@@ -994,18 +897,15 @@ public:
         }
         dragCut = k;
     }
-
     void mouseDrag (const juce::MouseEvent& e) override
     {
         if (e.mods.isPopupMenu())
             return;
-
         if (draggingCursor)
         {
             setCursorFromX ((float) e.x);
             return;
         }
-
         if (dragCut >= 0)
         {
             if (! dragPushed)
@@ -1023,7 +923,6 @@ public:
             clampView();
         }
     }
-
     void mouseUp (const juce::MouseEvent&) override
     {
         if (dragCut >= 0 && dragPushed)
@@ -1032,7 +931,6 @@ public:
         dragPushed = false;
         draggingCursor = false;
     }
-
     void mouseDoubleClick (const juce::MouseEvent& e) override
     {
         if (e.y < kRulerH)
@@ -1041,7 +939,6 @@ public:
             return;
         proc.addCut (proc.snapIfEnabled ((int64_t) xToSample ((float) e.x)));
     }
-
     void mouseWheelMove (const juce::MouseEvent& e, const juce::MouseWheelDetails& w) override
     {
         if (e.mods.isShiftDown())
@@ -1055,7 +952,6 @@ public:
             zoomBy (w.deltaY > 0.0f ? 0.8 : 1.25, (double) xToSample ((float) e.x));
         }
     }
-
 private:
     void scrollBarMoved (juce::ScrollBar*, double newRangeStart) override
     {
@@ -1063,34 +959,28 @@ private:
         autoFit = false;
         cacheDirty = true;
     }
-
     void updateScrollBar()
     {
         scrollBar.setRangeLimits (0.0, maxSpan());
         scrollBar.setCurrentRange (viewStart, viewSpan, juce::dontSendNotification);
     }
-
     void setCursorFromX (float x)
     {
         const int64_t len = proc.getCaptureLength();
         cursorIdx = juce::jlimit ((int64_t) 0, len, (int64_t) xToSample (x));
     }
-
     double xToSample (float x) const
     {
         return viewStart + (double) x * viewSpan / (double) std::max (1, getWidth());
     }
-
     float sampleToX (double s) const
     {
         return (float) ((s - viewStart) * (double) getWidth() / viewSpan);
     }
-
     double maxSpan() const
     {
         return std::max ((double) proc.getCaptureLength(), proc.getSampleRate() * 2.0);
     }
-
     void clampView()
     {
         viewSpan  = juce::jlimit (32.0, maxSpan(), viewSpan);
@@ -1098,7 +988,6 @@ private:
         cacheDirty = true;
         updateScrollBar();
     }
-
     void zoomBy (double factor, double anchor)
     {
         const double newSpan = juce::jlimit (32.0, maxSpan(), viewSpan * factor);
@@ -1108,7 +997,6 @@ private:
         autoFit = false;
         clampView();
     }
-
     int findCutNear (float x) const
     {
         const auto c = proc.getCuts();
@@ -1121,20 +1009,15 @@ private:
         }
         return best;
     }
-
     void timerCallback() override
     {
         const auto rev = proc.getRevision();
         const auto len = proc.getCaptureLength();
         const auto fm  = proc.getFadeMs();
-
         if (len <= 0)
             cursorIdx = -1;
-
         if (autoFit && len != lastLen)
             fitView();
-
-        // seguir el playhead del host cuando hay zoom
         if (follow && ! autoFit && proc.isHostPlaying())
         {
             const int64_t ph = proc.getPlayheadIndex();
@@ -1145,7 +1028,6 @@ private:
                 clampView();
             }
         }
-
         if (rev != lastRev || len != lastLen || fm != lastFade)
         {
             cacheDirty = true;
@@ -1156,30 +1038,23 @@ private:
         }
         repaint();
     }
-
     void drawRuler (juce::Graphics& g, juce::Rectangle<int> r) const
     {
         g.setColour (juce::Colour (0xff22262c));
         g.fillRect (r);
-
         const double sr = proc.getSampleRate();
         if (sr <= 0.0 || getWidth() <= 0)
             return;
-
         const double secPerPx = viewSpan / sr / (double) getWidth();
         static const double steps[] = { 0.005, 0.01, 0.02, 0.05, 0.1, 0.2, 0.5, 1, 2, 5, 10, 15, 30, 60, 120, 300 };
         const int nSteps = (int) (sizeof (steps) / sizeof (steps[0]));
-
         double step = steps[nSteps - 1];
         for (int i = 0; i < nSteps; ++i)
             if (steps[i] / secPerPx >= 70.0) { step = steps[i]; break; }
-
-        // la regla muestra el tiempo del host (igual que el contador del DAW)
         const double off = proc.isHostStartKnown() ? (double) proc.getCaptureStartHost() / sr : 0.0;
         const double t0 = off + viewStart / sr;
         const double t1 = off + (viewStart + viewSpan) / sr;
         const int decimals = step < 0.05 ? 3 : (step < 1.0 ? 2 : 0);
-
         g.setFont (11.0f);
         for (double t = std::ceil (t0 / step) * step; t <= t1; t += step)
         {
@@ -1191,25 +1066,20 @@ private:
                         juce::Justification::centredLeft, false);
         }
     }
-
     void rebuildCache (int w, int h)
     {
         cache = juce::Image (juce::Image::ARGB, std::max (1, w), std::max (1, h), true);
         juce::Graphics g (cache);
-
         const auto& cap = proc.getCapture();
         const int64_t len = proc.getCaptureLength();
         const auto map = proc.getGainMapCopy();
         const bool analyzed = map.count > 0;
-
         const int64_t fade = std::min<int64_t> (
             map.minLen,
             (int64_t) std::llround ((double) proc.getFadeMs() * 0.001 * proc.getSampleRate()));
-
         const double spp = viewSpan / (double) w;
         const float mid   = (float) h * 0.5f;
         const float scale = mid * 0.92f;
-
         for (int x = 0; x < w; ++x)
         {
             const int64_t s0 = (int64_t) std::floor (viewStart + (double) x * spp);
@@ -1218,7 +1088,6 @@ private:
             if (s0 >= len) break;
             if (s0 < 0) continue;
             if (s1 > len) s1 = len;
-
             const int64_t stride = std::max<int64_t> (1, (s1 - s0) / 128);
             float mn = cap[(size_t) s0], mx = mn;
             for (int64_t j = s0; j < s1; j += stride)
@@ -1227,34 +1096,27 @@ private:
                 mn = std::min (mn, v);
                 mx = std::max (mx, v);
             }
-
             if (analyzed)
             {
-                // original (tenue)
                 const float top = mid - juce::jlimit (-1.0f, 1.0f, mx) * scale;
                 const float bot = mid - juce::jlimit (-1.0f, 1.0f, mn) * scale;
                 g.setColour (juce::Colour (0xff3b4350));
                 g.fillRect ((float) x, top, 1.0f, std::max (1.0f, bot - top));
             }
-
             const float gain = analyzed ? gainAt (map, (s0 + s1) / 2, fade) : 1.0f;
             const float top = mid - juce::jlimit (-1.0f, 1.0f, mx * gain) * scale;
             const float bot = mid - juce::jlimit (-1.0f, 1.0f, mn * gain) * scale;
             g.setColour (analyzed ? juce::Colour (0xff4cc9f0) : juce::Colour (0xff9fb3c8));
             g.fillRect ((float) x, top, 1.0f, std::max (1.0f, bot - top));
         }
-
         cacheDirty = false;
     }
-
-    //==========================================================================
     NivelPluginProcessor& proc;
-    juce::ScrollBar scrollBar { false };   // barra horizontal
+    juce::ScrollBar scrollBar { false };
     juce::Image cache;
     bool cacheDirty = true;
     bool autoFit = true;
     bool follow = true;
-
     double viewStart = 0.0;
     double viewSpan  = 96000.0;
     int lastDragX = 0;
@@ -1262,16 +1124,12 @@ private:
     bool dragPushed = false;
     bool draggingCursor = false;
     int64_t cursorIdx = -1;
-
     uint32_t lastRev = 0xffffffffu;
     int64_t  lastLen = -1;
     float    lastFade = -1.0f;
-
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (WaveformView)
 };
 
-//==============================================================================
-// Cuadro de confirmacion propio (sin depender de dialogos del sistema)
 class ConfirmOverlay : public juce::Component
 {
 public:
@@ -1281,35 +1139,28 @@ public:
         noBtn.setButtonText ("Cancelar");
         addAndMakeVisible (yesBtn);
         addAndMakeVisible (noBtn);
-
         yesBtn.onClick = [this] { setVisible (false); if (onYes) onYes(); };
         noBtn.onClick  = [this] { setVisible (false); };
     }
-
     std::function<void()> onYes;
-
     void paint (juce::Graphics& g) override
     {
         g.fillAll (juce::Colours::black.withAlpha (0.6f));
-
         auto box = boxBounds();
         g.setColour (juce::Colour (0xff252a31));
         g.fillRoundedRectangle (box.toFloat(), 8.0f);
         g.setColour (juce::Colour (0xff4a5360));
         g.drawRoundedRectangle (box.toFloat(), 8.0f, 1.0f);
-
         auto title = box.removeFromTop (46);
         g.setColour (juce::Colours::white);
         g.setFont (18.0f);
         g.drawText (T ("¿Estás seguro?"), title, juce::Justification::centred);
-
         box.removeFromBottom (44);
         g.setColour (juce::Colour (0xffaab2bd));
         g.setFont (13.0f);
         g.drawFittedText (T ("Se borrarán la captura, los cortes y el análisis.\nEsta acción no se puede deshacer."),
                           box.reduced (14, 0), juce::Justification::centred, 3);
     }
-
     void resized() override
     {
         auto box = boxBounds();
@@ -1318,31 +1169,25 @@ public:
         btns.removeFromLeft (12);
         noBtn.setBounds (btns);
     }
-
-    void mouseDown (const juce::MouseEvent&) override {}   // bloquea lo que hay debajo
-
+    void mouseDown (const juce::MouseEvent&) override {}
 private:
     juce::Rectangle<int> boxBounds() const
     {
         return juce::Rectangle<int> (0, 0, 340, 150).withCentre (getLocalBounds().getCentre());
     }
-
     juce::TextButton yesBtn, noBtn;
 };
 
-//==============================================================================
 class NivelPluginEditor : public juce::AudioProcessorEditor, private juce::Timer
 {
 public:
     using SliderAtt = juce::AudioProcessorValueTreeState::SliderAttachment;
     using ButtonAtt = juce::AudioProcessorValueTreeState::ButtonAttachment;
-
     explicit NivelPluginEditor (NivelPluginProcessor& p)
         : juce::AudioProcessorEditor (&p), proc (p), wave (p)
     {
         setLookAndFeel (&lnf);
         lnf.setColourScheme (juce::LookAndFeel_V4::getMidnightColourScheme());
-
         captureBtn.setButtonText (T ("Capturar Audio"));
         analyzeBtn.setButtonText ("Analizar");
         splitBtn.setButtonText (T ("Dividir Automáticamente"));
@@ -1356,7 +1201,6 @@ public:
         zeroBtn.setButtonText ("Cortes en cruce por cero");
         followBtn.setButtonText ("Seguir playhead");
         autoStopBtn.setButtonText (T ("Detener captura al parar el host"));
-
         for (auto* b : { &captureBtn, &analyzeBtn, &splitBtn, &clearBtn, &undoBtn, &redoBtn,
                          &zoomOutBtn, &zoomInBtn, &fitBtn })
             addAndMakeVisible (*b);
@@ -1364,9 +1208,7 @@ public:
         addAndMakeVisible (zeroBtn);
         addAndMakeVisible (followBtn);
         addAndMakeVisible (autoStopBtn);
-
         followBtn.setToggleState (true, juce::dontSendNotification);
-
         auto setupSlider = [this] (juce::Slider& s, const juce::String& suffix)
         {
             s.setSliderStyle (juce::Slider::LinearHorizontal);
@@ -1380,19 +1222,15 @@ public:
             l.setJustificationType (juce::Justification::centredLeft);
             addAndMakeVisible (l);
         };
-
         setupSlider (targetSlider, " dBFS");
         setupSlider (fadeSlider,   " ms");
         setupSlider (threshSlider, " dBFS");
         setupSlider (minSilSlider, " ms");
-
         setupLabel (targetLabel, "Nivel objetivo");
         setupLabel (fadeLabel,   "Crossfade");
         setupLabel (threshLabel, "Umbral silencio");
         setupLabel (minSilLabel, T ("Silencio mín."));
-
         addAndMakeVisible (wave);
-
         targetAtt   = std::make_unique<SliderAtt> (proc.apvts, "target",    targetSlider);
         fadeAtt     = std::make_unique<SliderAtt> (proc.apvts, "fade",      fadeSlider);
         threshAtt   = std::make_unique<SliderAtt> (proc.apvts, "silthresh", threshSlider);
@@ -1400,16 +1238,10 @@ public:
         applyAtt    = std::make_unique<ButtonAtt> (proc.apvts, "apply",     applyBtn);
         zeroAtt     = std::make_unique<ButtonAtt> (proc.apvts, "zerocross", zeroBtn);
         autoStopAtt = std::make_unique<ButtonAtt> (proc.apvts, "autostop",  autoStopBtn);
-
         captureBtn.onClick = [this]
         {
-            if (proc.isCapturing())
-                proc.stopCapture();
-            else
-            {
-                proc.startCapture();
-                wave.fitView();
-            }
+            proc.startCapture();
+            wave.fitView();
         };
         analyzeBtn.onClick = [this] { proc.analyze(); };
         splitBtn.onClick   = [this] { proc.autoSplit(); };
@@ -1419,7 +1251,6 @@ public:
         zoomOutBtn.onClick = [this] { wave.zoomOut(); };
         fitBtn.onClick     = [this] { wave.fitView(); };
         followBtn.onClick  = [this] { wave.setFollow (followBtn.getToggleState()); };
-
         clearBtn.onClick = [this]
         {
             if (proc.getCaptureLength() > 0 || proc.isAnalyzed())
@@ -1433,44 +1264,35 @@ public:
                 wave.fitView();
             }
         };
-
         confirm.onYes = [this]
         {
             proc.clearAll();
             wave.fitView();
         };
-        addChildComponent (confirm);   // siempre el ultimo: queda encima de todo
-
+        addChildComponent (confirm);
         setResizable (true, true);
         setResizeLimits (560, 300, 2400, 1200);
         setSize (800, 400);
-
         startTimerHz (10);
     }
-
     ~NivelPluginEditor() override
     {
         stopTimer();
         setLookAndFeel (nullptr);
     }
-
     void paint (juce::Graphics& g) override
     {
         g.fillAll (juce::Colour (0xff101317));
     }
-
     void resized() override
     {
         auto r = getLocalBounds().reduced (8);
-
         auto row1 = r.removeFromTop (28);  r.removeFromTop (4);
         auto row2 = r.removeFromTop (24);  r.removeFromTop (4);
         auto row3 = r.removeFromTop (24);  r.removeFromTop (4);
         auto row4 = r.removeFromTop (24);  r.removeFromTop (6);
-
         layoutRow (row1, { { &captureBtn, 1.3f }, { &analyzeBtn, 0.9f }, { &splitBtn, 1.8f },
                            { &clearBtn, 0.9f }, { &undoBtn, 1.0f }, { &redoBtn, 1.0f } }, 6);
-
         {
             applyBtn.setBounds (row2.removeFromRight (150));
             row2.removeFromRight (8);
@@ -1487,14 +1309,11 @@ public:
             placeLabelled (b, minSilLabel, minSilSlider, 100);
             zeroBtn.setBounds (row3);
         }
-
         layoutRow (row4, { { &zoomOutBtn, 0.8f }, { &zoomInBtn, 0.8f }, { &fitBtn, 0.9f },
                            { &followBtn, 1.4f }, { &autoStopBtn, 2.2f } }, 6);
-
         wave.setBounds (r);
         confirm.setBounds (getLocalBounds());
     }
-
 private:
     static void layoutRow (juce::Rectangle<int> row,
                            std::initializer_list<std::pair<juce::Component*, float>> items,
@@ -1503,7 +1322,6 @@ private:
         float total = 0.0f;
         for (const auto& it : items)
             total += it.second;
-
         const float avail = (float) (row.getWidth() - gap * ((int) items.size() - 1));
         for (const auto& it : items)
         {
@@ -1512,34 +1330,37 @@ private:
             row.removeFromLeft (gap);
         }
     }
-
     static void placeLabelled (juce::Rectangle<int> cell, juce::Label& l, juce::Slider& s, int labelW)
     {
         l.setBounds (cell.removeFromLeft (labelW));
         s.setBounds (cell);
     }
-
     void timerCallback() override
     {
         const bool capturing = proc.isCapturing();
-        const auto txt = capturing ? T ("Detener captura") : T ("Capturar Audio");
+        const bool armed = proc.isArmed();
+        juce::String txt;
+        if (capturing)
+            txt = T ("● Grabando... (Espacio para pausar)");
+        else if (armed)
+            txt = T ("● Armado - Dale Play (Espacio)");
+        else if (proc.getCaptureLength() > 0)
+            txt = T ("● Continuar Captura");
+        else
+            txt = T ("Capturar Audio");
         if (captureBtn.getButtonText() != txt)
             captureBtn.setButtonText (txt);
-
         captureBtn.setColour (juce::TextButton::buttonColourId,
-                              capturing ? juce::Colour (0xff9b2226)
+                              (capturing || armed) ? juce::Colour (0xff9b2226)
                                         : lnf.findColour (juce::TextButton::buttonColourId));
-
         const bool hasData = proc.isBufferValid() && proc.getCaptureLength() > 0;
         analyzeBtn.setEnabled (hasData);
         splitBtn.setEnabled (hasData);
         undoBtn.setEnabled (proc.canUndo());
         redoBtn.setEnabled (proc.canRedo());
     }
-
     juce::LookAndFeel_V4 lnf;
     NivelPluginProcessor& proc;
-
     juce::TextButton captureBtn, analyzeBtn, splitBtn, clearBtn, undoBtn, redoBtn,
                      zoomOutBtn, zoomInBtn, fitBtn;
     juce::ToggleButton applyBtn, zeroBtn, followBtn, autoStopBtn;
@@ -1547,19 +1368,15 @@ private:
     juce::Label targetLabel, fadeLabel, threshLabel, minSilLabel;
     WaveformView wave;
     ConfirmOverlay confirm;
-
     std::unique_ptr<SliderAtt> targetAtt, fadeAtt, threshAtt, minSilAtt;
     std::unique_ptr<ButtonAtt> applyAtt, zeroAtt, autoStopAtt;
-
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (NivelPluginEditor)
 };
 
-//==============================================================================
 juce::AudioProcessorEditor* NivelPluginProcessor::createEditor()
 {
     return new NivelPluginEditor (*this);
 }
-
 juce::AudioProcessor* JUCE_CALLTYPE createPluginFilter()
 {
     return new NivelPluginProcessor();

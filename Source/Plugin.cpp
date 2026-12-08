@@ -179,9 +179,6 @@ public:
         playheadIdx.store ((havePos && hasStart.load()) ? hostPos - captureStartHost.load()
                                                         : kNoPlayhead);
 
-        // --- CAPTURA CON REC + ESPACIO estilo Melodyne ---
-        // REC arma, ESPACIO (Play) graba, ESPACIO (Stop) pausa sin borrar.
-        // CORREGIDO: posicion ABSOLUTA, respeta silencios y saltos del DAW.
         if (captureArmed.load())
         {
             if (havePos && playing)
@@ -193,11 +190,8 @@ public:
                 }
                 if (! capturing.load())
                 {
-                    // Al reanudar NO pegamos al final.
-                    // Si saltaste 8 compases adelante, esos 8 compases quedan en silencio.
                     capturing.store (true);
                 }
-                // Posicion ABSOLUTA en la captura, no relativa al ultimo audio
                 int64_t idx = hostPos - captureStartHost.load();
                 if (idx < 0)
                     return;
@@ -220,7 +214,6 @@ public:
             }
             else if (havePos && ! playing && capturing.load() && autoStopParam->load() > 0.5f)
             {
-                // Paraste con ESPACIO: pausa, NO borra, queda esperando el proximo REC
                 capturing.store (false);
                 captureArmed.store (false);
                 ++revision;
@@ -228,7 +221,6 @@ public:
             }
             else if (! havePos)
             {
-                // Sin playhead: modo secuencial simple
                 int64_t idx = seqPos.load();
                 seqPos.store (idx + n);
                 float* cap = capture.data();
@@ -247,9 +239,7 @@ public:
             return;
         }
 
-        // --- REPRODUCCION ---
-        if (applyParam->load() < 0.5f)
-            return;
+        // REPRODUCCION - Aplicar ganancia SIEMPRE ON, ya no se puede apagar
         if (! havePos || ! playing || ! hasStart.load())
             return;
         const uint32_t v = mapVersion.load (std::memory_order_acquire);
@@ -283,8 +273,6 @@ public:
         }
     }
 
-    // === ACCIONES GUI ===
-    // UN SOLO BOTON REC: primera vez borra y arma, las demas veces SOLO arma para continuar sin borrar
     void startCapture()
     {
         if (bufferValid.load() && captureLen.load() > 0)
@@ -345,9 +333,9 @@ public:
         if (len <= 0)
             return false;
         pushUndo();
-        if (zeroCrossParam->load() > 0.5f)
-            for (auto& c : cuts)
-                c = snapToZeroCrossing (c);
+        // Zero-cross SIEMPRE ON
+        for (auto& c : cuts)
+            c = snapToZeroCrossing (c);
         normaliseCuts (len);
         std::vector<int64_t> b;
         b.push_back (0);
@@ -419,9 +407,8 @@ public:
             }
         }
         cuts = std::move (found);
-        if (zeroCrossParam->load() > 0.5f)
-            for (auto& c : cuts)
-                c = snapToZeroCrossing (c);
+        for (auto& c : cuts)
+            c = snapToZeroCrossing (c);
         normaliseCuts (len);
         cutsDirty = true;
         ++revision;
@@ -467,7 +454,7 @@ public:
 
     void snapCut (int i)
     {
-        if (i < 0 || i >= (int) cuts.size() || zeroCrossParam->load() < 0.5f)
+        if (i < 0 || i >= (int) cuts.size())
             return;
         const int64_t len = captureLen.load();
         const int64_t lo = (i > 0 ? cuts[(size_t) i - 1] : 0) + 1;
@@ -480,7 +467,7 @@ public:
 
     int64_t snapIfEnabled (int64_t pos) const
     {
-        return zeroCrossParam->load() > 0.5f ? snapToZeroCrossing (pos) : pos;
+        return snapToZeroCrossing (pos);
     }
 
     bool canUndo() const noexcept { return ! undoStack.empty(); }
@@ -873,6 +860,7 @@ public:
         cacheDirty = true;
         updateScrollBar();
     }
+    // MOUSE INTACTO - NO SE TOCA
     void mouseDown (const juce::MouseEvent& e) override
     {
         lastDragX = e.x;
@@ -982,14 +970,17 @@ private:
     }
     void clampView()
     {
-        viewSpan  = juce::jlimit (32.0, maxSpan(), viewSpan);
+        // FIX ZOOM BUG: minimo 50ms, antes era 32 muestras y se loqueaba en capturas cortas de 10s
+        const double minSpan = std::max (2048.0, proc.getSampleRate() * 0.05);
+        viewSpan  = juce::jlimit (minSpan, maxSpan(), viewSpan);
         viewStart = juce::jlimit (0.0, std::max (0.0, (double) proc.getCaptureLength() - viewSpan), viewStart);
         cacheDirty = true;
         updateScrollBar();
     }
     void zoomBy (double factor, double anchor)
     {
-        const double newSpan = juce::jlimit (32.0, maxSpan(), viewSpan * factor);
+        const double minSpan = std::max (2048.0, proc.getSampleRate() * 0.05);
+        const double newSpan = juce::jlimit (minSpan, maxSpan(), viewSpan * factor);
         const double frac = (anchor - viewStart) / viewSpan;
         viewStart = anchor - frac * newSpan;
         viewSpan  = newSpan;
@@ -1187,6 +1178,7 @@ public:
     {
         setLookAndFeel (&lnf);
         lnf.setColourScheme (juce::LookAndFeel_V4::getMidnightColourScheme());
+        // Botones principales - idioma se actualiza en updateLanguage()
         captureBtn.setButtonText (T ("Capturar Audio"));
         analyzeBtn.setButtonText ("Analizar");
         splitBtn.setButtonText (T ("Dividir Automáticamente"));
@@ -1196,18 +1188,14 @@ public:
         zoomOutBtn.setButtonText ("Zoom -");
         zoomInBtn.setButtonText ("Zoom +");
         fitBtn.setButtonText ("Ajustar");
-        applyBtn.setButtonText ("Aplicar ganancia");
-        zeroBtn.setButtonText ("Cortes en cruce por cero");
-        followBtn.setButtonText ("Seguir playhead");
+        langBtn.setButtonText ("ES | EN");
+        infoBtn.setButtonText ("?");
         autoStopBtn.setButtonText (T ("Detener captura al parar el host"));
         for (auto* b : { &captureBtn, &analyzeBtn, &splitBtn, &clearBtn, &undoBtn, &redoBtn,
-                         &zoomOutBtn, &zoomInBtn, &fitBtn })
+                         &zoomOutBtn, &zoomInBtn, &fitBtn, &langBtn, &infoBtn })
             addAndMakeVisible (*b);
-        addAndMakeVisible (applyBtn);
-        addAndMakeVisible (zeroBtn);
-        addAndMakeVisible (followBtn);
+        // OJO: applyBtn, zeroBtn, followBtn ya NO se muestran - siempre ON por dentro
         addAndMakeVisible (autoStopBtn);
-        followBtn.setToggleState (true, juce::dontSendNotification);
         auto setupSlider = [this] (juce::Slider& s, const juce::String& suffix)
         {
             s.setSliderStyle (juce::Slider::LinearHorizontal);
@@ -1234,8 +1222,7 @@ public:
         fadeAtt     = std::make_unique<SliderAtt> (proc.apvts, "fade",      fadeSlider);
         threshAtt   = std::make_unique<SliderAtt> (proc.apvts, "silthresh", threshSlider);
         minSilAtt   = std::make_unique<SliderAtt> (proc.apvts, "minsil",    minSilSlider);
-        applyAtt    = std::make_unique<ButtonAtt> (proc.apvts, "apply",     applyBtn);
-        zeroAtt     = std::make_unique<ButtonAtt> (proc.apvts, "zerocross", zeroBtn);
+        // Attachments de los botones ocultos ya no se crean para no mostrarlos, pero el parametro queda en true
         autoStopAtt = std::make_unique<ButtonAtt> (proc.apvts, "autostop",  autoStopBtn);
         captureBtn.onClick = [this]
         {
@@ -1249,7 +1236,14 @@ public:
         zoomInBtn.onClick  = [this] { wave.zoomIn(); };
         zoomOutBtn.onClick = [this] { wave.zoomOut(); };
         fitBtn.onClick     = [this] { wave.fitView(); };
-        followBtn.onClick  = [this] { wave.setFollow (followBtn.getToggleState()); };
+        langBtn.onClick = [this] { isEnglish = ! isEnglish; updateLanguage(); };
+        infoBtn.onClick = [this]
+        {
+            juce::AlertWindow::showMessageBoxAsync (juce::AlertWindow::InfoIcon,
+                "NIVEL - Acerca de",
+                "Esta herramienta fue creada por Carlos O. Figueroa G. en el año 2026\nVersion actual: v1.2.0\n(C) 2026 Carlos Figueroa Music. Todos los derechos reservados.",
+                "OK");
+        };
         clearBtn.onClick = [this]
         {
             if (proc.getCaptureLength() > 0 || proc.isAnalyzed())
@@ -1272,6 +1266,7 @@ public:
         setResizable (true, true);
         setResizeLimits (560, 300, 2400, 1200);
         setSize (800, 400);
+        updateLanguage();
         startTimerHz (10);
     }
     ~NivelPluginEditor() override
@@ -1282,10 +1277,19 @@ public:
     void paint (juce::Graphics& g) override
     {
         g.fillAll (juce::Colour (0xff101317));
+        // Titulo NIVEL arriba
+        g.setColour (juce::Colours::white);
+        g.setFont (juce::Font (18.0f, juce::Font::bold));
+        g.drawText ("NIVEL", 8, 0, 120, 28, juce::Justification::centredLeft, false);
     }
     void resized() override
     {
         auto r = getLocalBounds().reduced (8);
+        auto topBar = r.removeFromTop (28); r.removeFromTop (2);
+        // Top bar: NIVEL a la izquierda, ES|EN y ? a la derecha
+        infoBtn.setBounds (topBar.removeFromRight (28));
+        topBar.removeFromRight (6);
+        langBtn.setBounds (topBar.removeFromRight (70));
         auto row1 = r.removeFromTop (28);  r.removeFromTop (4);
         auto row2 = r.removeFromTop (24);  r.removeFromTop (4);
         auto row3 = r.removeFromTop (24);  r.removeFromTop (4);
@@ -1293,27 +1297,63 @@ public:
         layoutRow (row1, { { &captureBtn, 1.3f }, { &analyzeBtn, 0.9f }, { &splitBtn, 1.8f },
                            { &clearBtn, 0.9f }, { &undoBtn, 1.0f }, { &redoBtn, 1.0f } }, 6);
         {
-            applyBtn.setBounds (row2.removeFromRight (150));
-            row2.removeFromRight (8);
             auto left = row2.removeFromLeft (row2.getWidth() / 2 - 6);
             row2.removeFromLeft (12);
             placeLabelled (left, targetLabel, targetSlider, 100);
             placeLabelled (row2, fadeLabel, fadeSlider, 100);
         }
         {
-            const int third = (row3.getWidth() - 24) / 3;
-            auto a = row3.removeFromLeft (third);  row3.removeFromLeft (12);
-            auto b = row3.removeFromLeft (third);  row3.removeFromLeft (12);
+            const int half = (row3.getWidth() - 12) / 2;
+            auto a = row3.removeFromLeft (half); row3.removeFromLeft (12);
             placeLabelled (a, threshLabel, threshSlider, 100);
-            placeLabelled (b, minSilLabel, minSilSlider, 100);
-            zeroBtn.setBounds (row3);
+            placeLabelled (row3, minSilLabel, minSilSlider, 100);
         }
         layoutRow (row4, { { &zoomOutBtn, 0.8f }, { &zoomInBtn, 0.8f }, { &fitBtn, 0.9f },
-                           { &followBtn, 1.4f }, { &autoStopBtn, 2.2f } }, 6);
+                           { &autoStopBtn, 2.2f } }, 6);
         wave.setBounds (r);
         confirm.setBounds (getLocalBounds());
     }
 private:
+    void updateLanguage()
+    {
+        // Guarda si esta grabando para no perder el texto de Capturar
+        const bool capturing = proc.isCapturing();
+        const bool armed = proc.isArmed();
+        if (isEnglish)
+        {
+            langBtn.setButtonText ("EN | ES");
+            if (! capturing && ! armed && proc.getCaptureLength() <= 0)
+                captureBtn.setButtonText ("Capture Audio");
+            analyzeBtn.setButtonText ("Analyze");
+            splitBtn.setButtonText ("Split Automatically");
+            clearBtn.setButtonText ("Clear");
+            undoBtn.setButtonText ("Undo");
+            redoBtn.setButtonText ("Redo");
+            fitBtn.setButtonText ("Fit");
+            autoStopBtn.setButtonText ("Stop capture when host stops");
+            targetLabel.setText ("Target Level", juce::dontSendNotification);
+            fadeLabel.setText ("Crossfade", juce::dontSendNotification);
+            threshLabel.setText ("Silence Threshold", juce::dontSendNotification);
+            minSilLabel.setText ("Min Silence", juce::dontSendNotification);
+        }
+        else
+        {
+            langBtn.setButtonText ("ES | EN");
+            if (! capturing && ! armed && proc.getCaptureLength() <= 0)
+                captureBtn.setButtonText (T ("Capturar Audio"));
+            analyzeBtn.setButtonText ("Analizar");
+            splitBtn.setButtonText (T ("Dividir Automáticamente"));
+            clearBtn.setButtonText ("Limpiar");
+            undoBtn.setButtonText ("Deshacer");
+            redoBtn.setButtonText ("Rehacer");
+            fitBtn.setButtonText ("Ajustar");
+            autoStopBtn.setButtonText (T ("Detener captura al parar el host"));
+            targetLabel.setText ("Nivel objetivo", juce::dontSendNotification);
+            fadeLabel.setText ("Crossfade", juce::dontSendNotification);
+            threshLabel.setText ("Umbral silencio", juce::dontSendNotification);
+            minSilLabel.setText (T ("Silencio mín."), juce::dontSendNotification);
+        }
+    }
     static void layoutRow (juce::Rectangle<int> row,
                            std::initializer_list<std::pair<juce::Component*, float>> items,
                            int gap)
@@ -1340,13 +1380,13 @@ private:
         const bool armed = proc.isArmed();
         juce::String txt;
         if (capturing)
-            txt = T ("● Grabando... (Espacio para pausar)");
+            txt = isEnglish ? T ("● Recording... (Space to pause)") : T ("● Grabando... (Espacio para pausar)");
         else if (armed)
-            txt = T ("● Armado - Dale Play (Espacio)");
+            txt = isEnglish ? T ("● Armed - Press Play (Space)") : T ("● Armado - Dale Play (Espacio)");
         else if (proc.getCaptureLength() > 0)
-            txt = T ("● Continuar Captura");
+            txt = isEnglish ? T ("● Continue Capture") : T ("● Continuar Captura");
         else
-            txt = T ("Capturar Audio");
+            txt = isEnglish ? "Capture Audio" : T ("Capturar Audio");
         if (captureBtn.getButtonText() != txt)
             captureBtn.setButtonText (txt);
         captureBtn.setColour (juce::TextButton::buttonColourId,
@@ -1361,14 +1401,17 @@ private:
     juce::LookAndFeel_V4 lnf;
     NivelPluginProcessor& proc;
     juce::TextButton captureBtn, analyzeBtn, splitBtn, clearBtn, undoBtn, redoBtn,
-                     zoomOutBtn, zoomInBtn, fitBtn;
-    juce::ToggleButton applyBtn, zeroBtn, followBtn, autoStopBtn;
+                     zoomOutBtn, zoomInBtn, fitBtn, langBtn, infoBtn;
+    juce::ToggleButton autoStopBtn;
+    // Estos existen pero ya NO se muestran: siempre ON por dentro
+    juce::ToggleButton applyBtn, zeroBtn, followBtn;
     juce::Slider targetSlider, fadeSlider, threshSlider, minSilSlider;
     juce::Label targetLabel, fadeLabel, threshLabel, minSilLabel;
     WaveformView wave;
     ConfirmOverlay confirm;
+    bool isEnglish = false;
     std::unique_ptr<SliderAtt> targetAtt, fadeAtt, threshAtt, minSilAtt;
-    std::unique_ptr<ButtonAtt> applyAtt, zeroAtt, autoStopAtt;
+    std::unique_ptr<ButtonAtt> autoStopAtt;
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (NivelPluginEditor)
 };
 

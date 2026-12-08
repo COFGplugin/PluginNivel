@@ -46,7 +46,7 @@ class NivelPluginProcessor : public juce::AudioProcessor {
 public:
   NivelPluginProcessor(): AudioProcessor(BusesProperties().withInput("Input",juce::AudioChannelSet::mono(),true).withOutput("Output",juce::AudioChannelSet::mono(),true)), apvts(*this,nullptr,"STATE",createLayout()){
     capture.assign((size_t)kMaxCaptureSamples,0.0f);
-    targetParam=apvts.getRawParameterValue("target"); fadeParam=apvts.getRawParameterValue("fade"); threshParam=apvts.getRawParameterValue("silthresh"); minSilParam=apvts.getRawParameterValue("minsil");
+    targetParam=apvts.getRawParameterValue("target"); fadeParam=apvts.getRawParameterValue("fade"); threshParam=apvts.getRawParameterValue("silthresh"); autoStopParam=apvts.getRawParameterValue("autostop");
   }
   static juce::AudioProcessorValueTreeState::ParameterLayout createLayout(){
     using namespace juce; AudioProcessorValueTreeState::ParameterLayout l;
@@ -114,7 +114,7 @@ private:
   void pushUndo(){ undoStack.push_back(makeSnapshot()); if((int)undoStack.size()>kMaxUndoSteps) undoStack.erase(undoStack.begin()); redoStack.clear(); }
   void restoreSnapshot(const Snapshot& s){ cuts=s.cuts; setGainMap(s.map,s.analyzed); cutsDirty=s.dirty; ++revision; }
   void setGainMap(const GainMap& m,bool a){ { juce::SpinLock::ScopedLockType lk(mapLock); sharedMap=m; mapVersion.fetch_add(1,std::memory_order_release);} analyzed.store(a); }
-  int64_t snapToZeroCrossing(int64_t idx) const { int64_t len=captureLen.load(); int64_t win=std::max<int64_t>(1,(int64_t)(0.010*currentSR.load())); float* c=capture.data(); auto cr=[c,len](int64_t i){ if(i<0||i+1>=len) return false; return (c[i]<=0.0f&&c[i+1]>0.0f)||(c[i]>=0.0f&&c[i+1]<0.0f); }; for(int64_t d=0;d<=win;++d){ if(cr(idx+d)) return idx+d+1; if(cr(idx-d)) return idx-d+1; } return idx; }
+  int64_t snapToZeroCrossing(int64_t idx) const { int64_t len=captureLen.load(); int64_t win=std::max<int64_t>(1,(int64_t)(0.010*currentSR.load())); const float* c=capture.data(); auto cr=[c,len](int64_t i){ if(i<0||i+1>=len) return false; return (c[i]<=0.0f&&c[i+1]>0.0f)||(c[i]>=0.0f&&c[i+1]<0.0f); }; for(int64_t d=0;d<=win;++d){ if(cr(idx+d)) return idx+d+1; if(cr(idx-d)) return idx-d+1; } return idx; }
   void normaliseCuts(int64_t len){ int64_t mg=std::max<int64_t>(1,(int64_t)(0.010*currentSR.load())); std::sort(cuts.begin(),cuts.end()); std::vector<int64_t> out; int64_t last=0; for(auto c:cuts){ if(c-last>=mg&&len-c>=mg&&(int)out.size()<kMaxSections-1){out.push_back(c); last=c;}} cuts=std::move(out); }
   std::vector<float> capture; std::vector<int64_t> cuts; bool cutsDirty=false; std::vector<Snapshot> undoStack,redoStack;
   std::atomic<bool> capturing{false},captureArmed{false},bufferValid{false},analyzed{false},hasStart{false},hostPlaying{false};

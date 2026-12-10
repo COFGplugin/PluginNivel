@@ -1409,6 +1409,7 @@ private:
         const bool capturing = proc.isCapturing();
         const bool armed = proc.isArmed();
         const bool activated = proc.license.isActivated();
+        proc.license.persistLastSeenIfNeeded();
         licenseBtn.setButtonText (activated ? T ("Activado ✓") : T ("Activar"));
         licenseBtn.setColour (juce::TextButton::buttonColourId,
                               activated ? juce::Colour (0xff2e7d32) : juce::Colour (0xff9b2226));

@@ -1399,7 +1399,7 @@ private:
             targetLabel.setText ("Nivel objetivo", juce::dontSendNotification);
             fadeLabel.setText ("Crossfade", juce::dontSendNotification);
             threshLabel.setText ("Umbral silencio", juce::dontSendNotification);
-            minSilLabel.setText (T ("Silencio mín."), juce::dontSendNotification);
+            minSilLabel.setText (T ("Sensibilidad"), juce::dontSendNotification);
         }
     }
     static void layoutRow (juce::Rectangle<int> row,

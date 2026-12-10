@@ -24,6 +24,25 @@ namespace nivel
             opts.osxLibrarySubFolder = "Application Support";
             props = std::make_unique<juce::PropertiesFile> (opts);
             load();
+
+            // Reloj mas reciente que hayamos visto en este equipo, para
+            // detectar si alguien atrasa el reloj del sistema para intentar
+            // "resetear" una prueba de 15/30 dias. Se guarda en el mismo
+            // archivo de propiedades.
+            lastSeenMs = props->getValue ("lastSeen", "0").getLargeIntValue();
+            const auto nowMs = juce::Time::getCurrentTime().toMilliseconds();
+            if (lastSeenMs <= 0)
+            {
+                lastSeenMs = nowMs;
+                persistLastSeen();
+            }
+        }
+
+        ~License() override
+        {
+            // Guarda el ultimo reloj visto al cerrar, para que el margen de
+            // tolerancia no se reinicie en la siguiente apertura.
+            persistLastSeen();
         }
 
         juce::String getProductID() override { return kProductID; }
@@ -56,6 +75,13 @@ namespace nivel
 
             save();
 
+            // Registra el reloj actual como punto de partida de esta
+            // activacion (importante para pruebas de 15/30 dias).
+            const auto nowMs = juce::Time::getCurrentTime().toMilliseconds();
+            if (nowMs > lastSeenMs)
+                lastSeenMs = nowMs;
+            persistLastSeen();
+
             if (! isActivated())
             {
                 // La firma era valida, pero no activo nada: puede ser que
@@ -74,13 +100,42 @@ namespace nivel
         // expira, isUnlocked() de JUCE se queda en false aunque este
         // correctamente activada -- por eso hay que revisar tambien
         // getExpiryTime() por separado.
+        //
+        // No hace ninguna escritura a disco (seguro para llamarse desde
+        // processBlock, en el hilo de audio).
         bool isActivated() const
         {
+            const auto nowMs = juce::Time::getCurrentTime().toMilliseconds();
+
+            // Proteccion contra atrasar el reloj del sistema para intentar
+            // "renovar" una prueba de 15/30 dias: si el reloj actual esta
+            // claramente por detras del reloj mas reciente que hemos visto
+            // en este equipo (con un margen de tolerancia para ajustes
+            // normales de hora), se trata como no activado.
+            constexpr juce::int64 rollbackToleranceMs = (juce::int64) 24 * 60 * 60 * 1000; // 24 horas
+            if (nowMs + rollbackToleranceMs < lastSeenMs)
+                return false;
+
+            if (nowMs > lastSeenMs)
+                lastSeenMs = nowMs; // solo en memoria; se guarda aparte
+
             if (isUnlocked())
                 return true;
 
             const auto exp = getExpiryTime();
-            return exp.toMilliseconds() > 0 && juce::Time::getCurrentTime() < exp;
+            return exp.toMilliseconds() > 0 && nowMs < exp.toMilliseconds();
+        }
+
+        // Guarda en disco el reloj mas reciente visto, si avanzo lo
+        // suficiente desde el ultimo guardado. Llamar solo desde un lugar
+        // que NO sea el hilo de audio (por ejemplo, el timerCallback del
+        // editor, a 10 Hz) -- hace E/S de disco.
+        void persistLastSeenIfNeeded()
+        {
+            constexpr juce::int64 persistIntervalMs = 60 * 1000; // 1 minuto
+            const auto stored = props->getValue ("lastSeen", "0").getLargeIntValue();
+            if (stored == 0 || lastSeenMs - stored > persistIntervalMs)
+                persistLastSeen();
         }
 
         // Para mostrarle al usuario "vence el ...". Vacio si es perpetua o
@@ -95,6 +150,13 @@ namespace nivel
         }
 
     private:
+        void persistLastSeen()
+        {
+            props->setValue ("lastSeen", juce::String (lastSeenMs));
+            props->saveIfNeeded();
+        }
+
         std::unique_ptr<juce::PropertiesFile> props;
+        mutable juce::int64 lastSeenMs = 0;
     };
 }

@@ -1229,7 +1229,7 @@ public:
         setupLabel (targetLabel, "Nivel objetivo");
         setupLabel (fadeLabel,   "Crossfade");
         setupLabel (threshLabel, "Umbral silencio");
-        setupLabel (minSilLabel, T ("Silencio mín."));
+        setupLabel (minSilLabel, T ("Sensibilidad"));
         addAndMakeVisible (wave);
         targetAtt   = std::make_unique<SliderAtt> (proc.apvts, "target",    targetSlider);
         fadeAtt     = std::make_unique<SliderAtt> (proc.apvts, "fade",      fadeSlider);
@@ -1364,7 +1364,7 @@ private:
             targetLabel.setText ("Target Level", juce::dontSendNotification);
             fadeLabel.setText ("Crossfade", juce::dontSendNotification);
             threshLabel.setText ("Silence Threshold", juce::dontSendNotification);
-            minSilLabel.setText ("Min Silence", juce::dontSendNotification);
+            minSilLabel.setText ("Sensitivity", juce::dontSendNotification);
         }
         else
         {
@@ -1412,6 +1412,7 @@ private:
         licenseBtn.setButtonText (activated ? T ("Activado ✓") : T ("Activar"));
         licenseBtn.setColour (juce::TextButton::buttonColourId,
                               activated ? juce::Colour (0xff2e7d32) : juce::Colour (0xff9b2226));
+                licenseBtn.setEnabled (! activated);
         juce::String txt;
         if (capturing)
             txt = isEnglish ? T ("● Recording... (Space to pause)") : T ("● Grabando... (Espacio para pausar)");

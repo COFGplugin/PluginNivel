@@ -1301,18 +1301,36 @@ public:
         stopTimer();
         setLookAndFeel (nullptr);
     }
-    void paint (juce::Graphics& g) override
+        void paint (juce::Graphics& g) override
     {
         g.fillAll (juce::Colour (0xff101317));
-        // Titulo NIVEL arriba
+
+        // Icono tipo "medidor de nivel": barras de altura variable, azul
+        // celeste. Dibujado por codigo (sin imagenes externas) para que
+        // compile igual en cualquier maquina.
+        const float barHeights[] = { 7.0f, 13.0f, 19.0f, 13.0f, 7.0f };
+        const float barW = 3.0f, gapW = 2.5f, baseY = 25.0f, iconX = 10.0f;
+        g.setColour (juce::Colour (0xff38bdf8));
+        for (int i = 0; i < 5; ++i)
+        {
+            const float h = barHeights[(size_t) i];
+            const float x = iconX + (float) i * (barW + gapW);
+            g.fillRoundedRectangle (x, baseY - h, barW, h, 1.2f);
+        }
+
+        // Titulo NIVEL arriba, con subtitulo TrackMono debajo en azul celeste
+        const float textX = iconX + 5.0f * (barW + gapW) + 8.0f;
         g.setColour (juce::Colours::white);
-        g.setFont (juce::Font (18.0f, juce::Font::bold));
-        g.drawText ("NIVEL", 8, 0, 120, 28, juce::Justification::centredLeft, false);
+        g.setFont (juce::Font (21.0f, juce::Font::bold));
+        g.drawText ("NIVEL", (int) textX, 0, 160, 24, juce::Justification::centredLeft, false);
+        g.setColour (juce::Colour (0xff38bdf8));
+        g.setFont (juce::Font (11.0f, juce::Font::italic));
+        g.drawText ("TrackMono", (int) textX + 1, 22, 160, 14, juce::Justification::centredLeft, false);
     }
     void resized() override
     {
         auto r = getLocalBounds().reduced (8);
-        auto topBar = r.removeFromTop (28); r.removeFromTop (2);
+        auto topBar = r.removeFromTop (36); r.removeFromTop (2);
         // Top bar: NIVEL a la izquierda, licencia | ES|EN | ? a la derecha
         infoBtn.setBounds (topBar.removeFromRight (28));
         topBar.removeFromRight (6);

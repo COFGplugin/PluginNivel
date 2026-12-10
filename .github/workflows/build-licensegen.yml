@@ -1,0 +1,27 @@
+name: Build NivelLicenseGen
+
+on:
+  push:
+    paths:
+      - 'licensing/gen/**'
+      - '.github/workflows/build-licensegen.yml'
+  workflow_dispatch: {}
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Configure
+        run: cmake -S licensing/gen -B licensing/gen/build -G "Visual Studio 17 2022" -A x64
+
+      - name: Build
+        run: cmake --build licensing/gen/build --config Release
+
+      - name: Upload NivelLicenseGen.exe
+        uses: actions/upload-artifact@v4
+        with:
+          name: NivelLicenseGen-windows
+          path: licensing/gen/build/NivelLicenseGen_artefacts/Release/NivelLicenseGen.exe

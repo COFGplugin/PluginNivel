@@ -6,7 +6,7 @@ namespace nivel
 {
     // Pega aqui la CLAVE PUBLICA que te imprime NivelLicenseGen --genkeys.
     // La clave PRIVADA nunca va aqui, ni se sube a GitHub.
-    inline const char* kPublicKey = "PASTE_PUBLIC_KEY_HERE";
+    inline const char* kPublicKey = "5,c0e43b590cc5b6d5a465c809638809656d5f5e8e9a76122fa3914fb4a092b959d1170c039f22f21dddb27f88e6cabe63ec94b498f87b8795730e7799999d8b3a0f435672cf1c110325f7f266c7b8e5e3f009daee20e2fb316bf16455bfb373425468d9dcac560d71cd0ca9023200bdedca09ec33b4e1a475c32182cf0ca41dc9e06b737d2e8a37267bd3c2b9e3cb232f5d169720553ea09b2af1af017528f152d5253b32a9751df8ee8aaf426209626f36ed1f53a646ab21cb439522dbb711da0cd05d7b3a797a41960499c158f3b2cb9974a66622aa7ca7ce24a794b775ba3fd9714ca252c8089b626732dca4c80c22f29c11d5d3b114fabfc784afb9058395";
     inline const char* kProductID = "NivelPlugin";
 
     // Activacion local (sin servidor), usando el sistema de licencias de JUCE

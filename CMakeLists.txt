@@ -46,6 +46,8 @@ target_compile_options(NivelPlugin PRIVATE
 target_link_libraries(NivelPlugin
     PRIVATE
         juce::juce_audio_utils
+        juce::juce_cryptography
+        juce::juce_product_unlocking
     PUBLIC
         juce::juce_recommended_config_flags
         juce::juce_recommended_warning_flags)

@@ -16,13 +16,17 @@
 
 namespace
 {
-    constexpr int64_t kMaxCaptureSamples = 48000LL * 300LL;
+    constexpr double  kMaxCaptureSeconds = 600.0; // tope de grabacion: 10 minutos, a cualquier sample rate
+    constexpr int64_t kDefaultMaxCaptureSamples = 48000LL * (int64_t) kMaxCaptureSeconds;
     constexpr int     kMaxSections       = 1024;
     constexpr int     kMaxUndoSteps      = 100;
     constexpr float   kSilenceFloor      = 1.0e-4f;
     constexpr int64_t kNoPlayhead        = std::numeric_limits<int64_t>::min();
     constexpr int     kRulerH            = 18;
     constexpr int     kScrollH           = 14;
+
+    // Modo aislamiento: estado forzado por seccion (Alt+click + botones).
+    enum : int8_t { kOvAuto = 0, kOvLevel = 1, kOvIsolate = 2, kOvKeep = 3 };
 
     juce::String T (const char* utf8) { return juce::String::fromUTF8 (utf8); }
 
@@ -95,7 +99,7 @@ public:
                               .withOutput ("Output", juce::AudioChannelSet::mono(), true)),
           apvts (*this, nullptr, "STATE", createLayout())
     {
-        capture.assign ((size_t) kMaxCaptureSamples, 0.0f);
+        capture.assign ((size_t) maxCaptureSamples.load(), 0.0f);
         targetParam    = apvts.getRawParameterValue ("target");
         fadeParam      = apvts.getRawParameterValue ("fade");
         zeroCrossParam = apvts.getRawParameterValue ("zerocross");
@@ -103,6 +107,10 @@ public:
         minSilParam    = apvts.getRawParameterValue ("minsil");
         applyParam     = apvts.getRawParameterValue ("apply");
         autoStopParam  = apvts.getRawParameterValue ("autostop");
+        isoEnableParam  = apvts.getRawParameterValue ("isoenable");
+        isoThreshParam  = apvts.getRawParameterValue ("isothresh");
+        isoAttenParam   = apvts.getRawParameterValue ("isoatten");
+        isoAttenDbParam = apvts.getRawParameterValue ("isoattendb");
     }
 
     static juce::AudioProcessorValueTreeState::ParameterLayout createLayout()
@@ -131,6 +139,21 @@ public:
             ParameterID { "apply", 1 }, "Aplicar ganancia", true));
         layout.add (std::make_unique<AudioParameterBool> (
             ParameterID { "autostop", 1 }, "Detener captura al parar", true));
+        // Modo aislamiento (opcional, desactivado por defecto): separa secciones de
+        // "sangrado"/fuga de otros instrumentos (ej. congas, bateria) para que no se
+        // nivelen igual que el instrumento principal.
+        layout.add (std::make_unique<AudioParameterBool> (
+            ParameterID { "isoenable", 1 }, "Modo aislamiento", false));
+        layout.add (std::make_unique<AudioParameterFloat> (
+            ParameterID { "isothresh", 1 }, "Umbral de aislamiento",
+            NormalisableRange<float> (-90.0f, -10.0f, 1.0f), -24.0f,
+            AudioParameterFloatAttributes().withLabel ("dBFS")));
+        layout.add (std::make_unique<AudioParameterBool> (
+            ParameterID { "isoatten", 1 }, "Secciones aisladas: atenuar", true));
+        layout.add (std::make_unique<AudioParameterFloat> (
+            ParameterID { "isoattendb", 1 }, "Atenuacion de aislamiento",
+            NormalisableRange<float> (0.0f, 24.0f, 0.1f), 6.0f,
+            AudioParameterFloatAttributes().withLabel ("dB")));
         return layout;
     }
 
@@ -140,6 +163,20 @@ public:
         const double csr = captureSR.load();
         if (csr > 0.0 && std::abs (csr - sampleRate) > 0.5)
             clearAll();
+
+        // El tope de captura es en SEGUNDOS (kMaxCaptureSeconds), no en muestras fijas:
+        // a mayor sample rate, se necesitan mas muestras para cubrir los mismos minutos.
+        const int64_t needed = (int64_t) (kMaxCaptureSeconds * sampleRate) + 1;
+        if (needed > maxCaptureSamples.load())
+        {
+            maxCaptureSamples.store (needed);
+            capture.assign ((size_t) needed, 0.0f);
+            captureLen.store (0);
+            seqPos.store (0);
+            hasStart.store (false);
+            capturing.store (false);
+            ++revision;
+        }
     }
 
     void releaseResources() override {}
@@ -156,6 +193,7 @@ public:
         const int n = buffer.getNumSamples();
         if (buffer.getNumChannels() < 1 || n <= 0)
             return;
+        const int64_t capMax = maxCaptureSamples.load();
         for (int ch = 1; ch < buffer.getNumChannels(); ++ch)
             buffer.clear (ch, 0, n);
         float* data = buffer.getWritePointer (0);
@@ -201,13 +239,13 @@ public:
                 for (int i = 0; i < n; ++i)
                 {
                     const int64_t j = idx + i;
-                    if (j >= 0 && j < kMaxCaptureSamples)
+                    if (j >= 0 && j < capMax)
                         cap[j] = data[i];
                 }
-                const int64_t end = std::min<int64_t> (idx + n, kMaxCaptureSamples);
+                const int64_t end = std::min<int64_t> (idx + n, capMax);
                 if (end > captureLen.load())
                     captureLen.store (end);
-                if (idx + n >= kMaxCaptureSamples)
+                if (idx + n >= capMax)
                 {
                     capturing.store (false);
                     captureArmed.store (false);
@@ -229,10 +267,10 @@ public:
                 for (int i = 0; i < n; ++i)
                 {
                     const int64_t j = idx + i;
-                    if (j >= 0 && j < kMaxCaptureSamples)
+                    if (j >= 0 && j < capMax)
                         cap[j] = data[i];
                 }
-                const int64_t end = std::min<int64_t> (idx + n, kMaxCaptureSamples);
+                const int64_t end = std::min<int64_t> (idx + n, capMax);
                 if (end > captureLen.load())
                     captureLen.store (end);
                 capturing.store (true);
@@ -295,6 +333,7 @@ public:
         hasStart.store (false);
         seqPos.store (0);
         cuts.clear();
+        sectionOverride.assign (1, kOvAuto);
         cutsDirty = false;
         undoStack.clear();
         redoStack.clear();
@@ -321,6 +360,7 @@ public:
         hasStart.store (false);
         seqPos.store (0);
         cuts.clear();
+        sectionOverride.assign (1, kOvAuto);
         cutsDirty = false;
         undoStack.clear();
         redoStack.clear();
@@ -355,6 +395,12 @@ public:
         m.count  = (int) b.size() - 1;
         m.minLen = len;
         const double targetLin = juce::Decibels::decibelsToGain ((double) targetParam->load());
+        if (sectionOverride.size() != (size_t) m.count)
+            sectionOverride.assign ((size_t) m.count, kOvAuto);
+        const bool   isoEnabled   = isoEnableParam->load() > 0.5f;
+        const double isoThreshLin = juce::Decibels::decibelsToGain ((double) isoThreshParam->load());
+        const bool   isoAttenMode = isoAttenParam->load() > 0.5f; // true = Atenuar, false = Dejar igual
+        const double isoAttenLin  = juce::Decibels::decibelsToGain (-(double) isoAttenDbParam->load());
         for (int k = 0; k < m.count; ++k)
         {
             const int64_t s = b[(size_t) k], e = b[(size_t) k + 1];
@@ -362,8 +408,23 @@ public:
             for (int64_t j = s; j < e; ++j)
                 peak = std::max (peak, std::abs (capture[(size_t) j]));
             m.start[k] = s;
-            m.gain[k]  = (peak > kSilenceFloor) ? (float) (targetLin / (double) peak) : 1.0f;
             m.minLen   = std::min (m.minLen, e - s);
+
+            const int8_t ov = sectionOverride[(size_t) k];
+            if (ov == kOvKeep)
+            {
+                m.gain[k] = 1.0f; // Mantener: no se toca esta seccion bajo ningun caso
+                continue;
+            }
+            bool treatAsIsolated;
+            if (ov == kOvLevel)        treatAsIsolated = false;
+            else if (ov == kOvIsolate) treatAsIsolated = true;
+            else                       treatAsIsolated = isoEnabled && (peak <= (float) isoThreshLin);
+
+            if (treatAsIsolated)
+                m.gain[k] = isoAttenMode ? (float) isoAttenLin : 1.0f;
+            else
+                m.gain[k] = (peak > kSilenceFloor) ? (float) (targetLin / (double) peak) : 1.0f;
         }
         setGainMap (m, true);
         cutsDirty = false;
@@ -421,6 +482,7 @@ public:
         for (auto& c : cuts)
             c = snapToZeroCrossing (c);
         normaliseCuts (len);
+        sectionOverride.assign (cuts.size() + 1, kOvAuto); // dividir de nuevo borra los forzados, igual que las divisiones manuales
         cutsDirty = true;
         ++revision;
     }
@@ -433,6 +495,7 @@ public:
         pushUndo();
         cuts.push_back (pos);
         std::sort (cuts.begin(), cuts.end());
+        sectionOverride.assign (cuts.size() + 1, kOvAuto);
         cutsDirty = true;
         ++revision;
     }
@@ -443,6 +506,7 @@ public:
             return;
         pushUndo();
         cuts.erase (cuts.begin() + i);
+        sectionOverride.assign (cuts.size() + 1, kOvAuto);
         cutsDirty = true;
         ++revision;
     }
@@ -519,6 +583,20 @@ public:
     double   getSampleRate()    const noexcept { return currentSR.load(); }
     float    getFadeMs()        const noexcept { return fadeParam->load(); }
     std::vector<int64_t> getCuts() const { return cuts; }
+
+    // Modo aislamiento: forzado manual por seccion (Alt+click + botones Automatico/Nivelar/Aislar/Mantener)
+    bool isIsolationEnabled() const noexcept { return isoEnableParam->load() > 0.5f; }
+    float getIsolationThreshDb() const noexcept { return isoThreshParam->load(); }
+    std::vector<int8_t> getSectionOverrides() const { return sectionOverride; }
+    void setSectionOverride (int k, int8_t state)
+    {
+        if (k < 0 || k >= (int) sectionOverride.size())
+            return;
+        pushUndo();
+        sectionOverride[(size_t) k] = state;
+        cutsDirty = true; // como con cualquier edicion de secciones, hace falta volver a "Analizar"
+        ++revision;
+    }
 
     GainMap getGainMapCopy() const
     {
@@ -598,6 +676,7 @@ public:
         cuts.clear();
         for (int k = 1; k < m.count; ++k)
             cuts.push_back (m.start[k]);
+        sectionOverride.assign (cuts.size() + 1, kOvAuto); // los forzados no se guardan en el proyecto, por simplicidad
         undoStack.clear();
         redoStack.clear();
         setGainMap (m, true);
@@ -612,6 +691,7 @@ private:
     struct Snapshot
     {
         std::vector<int64_t> cuts;
+        std::vector<int8_t>  overrides;
         GainMap map;
         bool analyzed = false;
         bool dirty = false;
@@ -619,10 +699,11 @@ private:
     Snapshot makeSnapshot() const
     {
         Snapshot s;
-        s.cuts     = cuts;
-        s.map      = getGainMapCopy();
-        s.analyzed = analyzed.load();
-        s.dirty    = cutsDirty;
+        s.cuts      = cuts;
+        s.overrides = sectionOverride;
+        s.map       = getGainMapCopy();
+        s.analyzed  = analyzed.load();
+        s.dirty     = cutsDirty;
         return s;
     }
     void pushUndo()
@@ -635,6 +716,9 @@ private:
     void restoreSnapshot (const Snapshot& s)
     {
         cuts = s.cuts;
+        sectionOverride = s.overrides;
+        if (sectionOverride.size() != cuts.size() + 1)
+            sectionOverride.assign (cuts.size() + 1, kOvAuto);
         setGainMap (s.map, s.analyzed);
         cutsDirty = s.dirty;
         ++revision;
@@ -685,6 +769,7 @@ private:
 
     std::vector<float> capture;
     std::vector<int64_t> cuts;
+    std::vector<int8_t> sectionOverride { kOvAuto }; // 1 por seccion: kOvAuto/kOvLevel/kOvIsolate/kOvKeep
     bool cutsDirty = false;
     std::vector<Snapshot> undoStack, redoStack;
     std::atomic<bool>     capturing { false };
@@ -699,6 +784,7 @@ private:
     std::atomic<int64_t>  playheadIdx { kNoPlayhead };
     std::atomic<double>   currentSR { 48000.0 };
     std::atomic<double>   captureSR { 0.0 };
+    std::atomic<int64_t>  maxCaptureSamples { kDefaultMaxCaptureSamples };
     std::atomic<uint32_t> revision { 0 };
     std::atomic<uint32_t> mapVersion { 0 };
     mutable juce::SpinLock mapLock;
@@ -712,6 +798,10 @@ private:
     std::atomic<float>* minSilParam    = nullptr;
     std::atomic<float>* applyParam     = nullptr;
     std::atomic<float>* autoStopParam  = nullptr;
+    std::atomic<float>* isoEnableParam  = nullptr;
+    std::atomic<float>* isoThreshParam  = nullptr;
+    std::atomic<float>* isoAttenParam   = nullptr;
+    std::atomic<float>* isoAttenDbParam = nullptr;
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (NivelPluginProcessor)
 };
 
@@ -745,6 +835,9 @@ public:
         updateScrollBar();
     }
     void setFollow (bool f) { follow = f; }
+    // Modo aislamiento: seccion elegida con Alt+click, o -1 si ninguna.
+    int  getSelectedSection() const noexcept { return selectedSection; }
+    void clearSelectedSection() { selectedSection = -1; repaint(); }
     void paint (juce::Graphics& g) override
     {
         g.fillAll (juce::Colour (0xff15181c));
@@ -785,6 +878,15 @@ public:
             b.push_back (0);
             b.insert (b.end(), cutsCopy.begin(), cutsCopy.end());
             b.push_back (len);
+            if (proc.isIsolationEnabled() && selectedSection >= 0 && selectedSection < (int) b.size() - 1)
+            {
+                const float xs = std::max (0.0f, sampleToX ((double) b[(size_t) selectedSection]));
+                const float xe = std::min ((float) getWidth(), sampleToX ((double) b[(size_t) selectedSection + 1]));
+                g.setColour (juce::Colour (0xffffffff).withAlpha (0.08f));
+                g.fillRect (juce::Rectangle<float> (xs, (float) area.getY(), xe - xs, (float) area.getHeight()));
+                g.setColour (juce::Colour (0xffffffff).withAlpha (0.5f));
+                g.drawRect (juce::Rectangle<float> (xs, (float) area.getY(), xe - xs, (float) area.getHeight()), 1.5f);
+            }
             if (showGains && map.count == (int) b.size() - 1)
             {
                 g.setFont (12.0f);
@@ -832,6 +934,8 @@ public:
                     g.fillPath (tri);
                 }
             }
+            if (proc.isIsolationEnabled())
+                drawIsolationOverlay (g, area, b);
         }
         const int64_t ph = proc.getPlayheadIndex();
         if (ph != kNoPlayhead)
@@ -881,6 +985,14 @@ public:
         draggingCursor = false;
         if (proc.getCaptureLength() <= 0 || ! proc.isBufferValid())
             return;
+        // Modo aislamiento: Alt+click selecciona una seccion para forzar su estado
+        // (Automatico/Nivelar/Aislar/Mantener) con los botones del editor.
+        if (e.mods.isAltDown() && proc.isIsolationEnabled() && e.y >= kRulerH)
+        {
+            selectedSection = findSectionAt ((float) e.x);
+            repaint();
+            return;
+        }
         if (e.y < kRulerH && ! e.mods.isPopupMenu())
         {
             draggingCursor = true;
@@ -1011,6 +1123,18 @@ private:
         }
         return best;
     }
+    // Indice de seccion (0..cuts.size()) que contiene la muestra bajo x, con los
+    // mismos limites {0, cuts..., len} que usan analyze() y el pintado de ganancias.
+    int findSectionAt (float x) const
+    {
+        const auto c = proc.getCuts();
+        const int64_t s = (int64_t) xToSample (x);
+        int k = 0;
+        for (; k < (int) c.size(); ++k)
+            if (s < c[(size_t) k])
+                break;
+        return k;
+    }
     void timerCallback() override
     {
         const auto rev = proc.getRevision();
@@ -1018,6 +1142,8 @@ private:
         const auto fm  = proc.getFadeMs();
         if (len <= 0)
             cursorIdx = -1;
+        if (selectedSection >= 0 && selectedSection >= (int) proc.getCuts().size() + 1)
+            selectedSection = -1; // la seleccion no sobrevive a un cambio de secciones (nuevo corte, dividir, limpiar...)
         if (autoFit && len != lastLen)
             fitView();
         if (follow && ! autoFit && proc.isHostPlaying())
@@ -1066,6 +1192,62 @@ private:
             g.setColour (juce::Colour (0xffaab2bd));
             g.drawText (formatTime (t, decimals), (int) x + 3, r.getY(), 80, r.getHeight(),
                         juce::Justification::centredLeft, false);
+        }
+    }
+    // Modo aislamiento: linea de umbral (estilo "fader" con brillo) + marcadores
+    // de las secciones forzadas a mano (Automatico/Nivelar/Aislar/Mantener).
+    void drawIsolationOverlay (juce::Graphics& g, juce::Rectangle<int> area, const std::vector<int64_t>& b) const
+    {
+        const float midY  = (float) area.getY() + (float) area.getHeight() * 0.5f;
+        const float scale = (float) area.getHeight() * 0.5f * 0.92f;
+        const float threshLin = (float) juce::Decibels::decibelsToGain ((double) proc.getIsolationThreshDb());
+        const float y = midY - juce::jlimit (0.0f, 1.0f, threshLin) * scale;
+        const float x0 = (float) area.getX() + 6.0f, x1 = (float) area.getRight() - 6.0f;
+        if (x1 > x0)
+        {
+            for (int i = 3; i >= 1; --i)
+            {
+                g.setColour (juce::Colour (0xffff5252).withAlpha (0.12f * (float) i));
+                g.drawLine (x0, y, x1, y, 1.0f + (float) i * 2.0f);
+            }
+            juce::ColourGradient grad (juce::Colour (0xffff8a60), x0, y, juce::Colour (0xffff5252), x1, y, false);
+            g.setGradientFill (grad);
+            g.drawLine (x0, y, x1, y, 2.0f);
+            g.setColour (juce::Colour (0xffff5252));
+            g.fillEllipse (x0 - 4.0f, y - 4.0f, 8.0f, 8.0f);
+            g.fillEllipse (x1 - 4.0f, y - 4.0f, 8.0f, 8.0f);
+            g.setColour (juce::Colour (0xff15181c));
+            g.drawEllipse (x0 - 4.0f, y - 4.0f, 8.0f, 8.0f, 1.2f);
+            g.drawEllipse (x1 - 4.0f, y - 4.0f, 8.0f, 8.0f, 1.2f);
+            const juce::String label = T ("Umbral de aislamiento ") + juce::String (proc.getIsolationThreshDb(), 0) + " dBFS";
+            g.setFont (11.0f);
+            const int lw = g.getCurrentFont().getStringWidth (label) + 14;
+            juce::Rectangle<float> pill (x1 - (float) lw, y - 18.0f, (float) lw, 15.0f);
+            g.setColour (juce::Colour (0xff1a0f12));
+            g.fillRoundedRectangle (pill, 7.0f);
+            g.setColour (juce::Colour (0xffff5252));
+            g.drawRoundedRectangle (pill, 7.0f, 1.0f);
+            g.setColour (juce::Colour (0xffffb3a0));
+            g.drawText (label, pill.toNearestInt(), juce::Justification::centred, false);
+        }
+
+        const auto ov = proc.getSectionOverrides();
+        for (int k = 0; k + 1 < (int) b.size() && k < (int) ov.size(); ++k)
+        {
+            if (ov[(size_t) k] == kOvAuto)
+                continue;
+            const float xs = std::max ((float) area.getX(), sampleToX ((double) b[(size_t) k]));
+            const float xe = std::min ((float) area.getRight(), sampleToX ((double) b[(size_t) k + 1]));
+            if (xe - xs < 10.0f)
+                continue;
+            const float cx = (xs + xe) * 0.5f;
+            const juce::Colour c = ov[(size_t) k] == kOvLevel   ? juce::Colour (0xff4cc9f0)
+                                  : ov[(size_t) k] == kOvIsolate ? juce::Colour (0xffff5252)
+                                                                 : juce::Colour (0xffb0b6bf); // kOvKeep
+            g.setColour (c);
+            g.fillEllipse (cx - 4.0f, (float) area.getY() + 4.0f, 8.0f, 8.0f);
+            g.setColour (juce::Colour (0xff15181c));
+            g.drawEllipse (cx - 4.0f, (float) area.getY() + 4.0f, 8.0f, 8.0f, 1.0f);
         }
     }
     void rebuildCache (int w, int h)
@@ -1126,6 +1308,7 @@ private:
     bool dragPushed = false;
     bool draggingCursor = false;
     int64_t cursorIdx = -1;
+    int selectedSection = -1;
     uint32_t lastRev = 0xffffffffu;
     int64_t  lastLen = -1;
     float    lastFade = -1.0f;
@@ -1229,7 +1412,22 @@ public:
         setupLabel (targetLabel, "Nivel objetivo");
         setupLabel (fadeLabel,   "Crossfade");
         setupLabel (threshLabel, "Umbral silencio");
-        setupLabel (minSilLabel, T ("Sensibilidad"));
+        setupLabel (minSilLabel, T ("Silencio mín."));
+        // Modo aislamiento: checkbox + umbral + Dejar igual/Atenuar + atenuacion, todo en una fila nueva
+        isoEnableBtn.setButtonText (T ("Modo aislamiento"));
+        addAndMakeVisible (isoEnableBtn);
+        setupSlider (isoThreshSlider, " dBFS");
+        setupSlider (isoAttenDbSlider, " dB");
+        setupLabel (isoThreshLabel, T ("Umbral aislamiento"));
+        setupLabel (isoAttenDbLabel, T ("Atenuación"));
+        isoAttenModeBtn.setClickingTogglesState (true);
+        addAndMakeVisible (isoAttenModeBtn);
+        forceAutoBtn.setButtonText (T ("Automático"));
+        forceLevelBtn.setButtonText (T ("Nivelar"));
+        forceIsolateBtn.setButtonText (T ("Aislar"));
+        forceKeepBtn.setButtonText (T ("Mantener"));
+        for (auto* b : { &forceAutoBtn, &forceLevelBtn, &forceIsolateBtn, &forceKeepBtn })
+            addAndMakeVisible (*b);
         addAndMakeVisible (wave);
         targetAtt   = std::make_unique<SliderAtt> (proc.apvts, "target",    targetSlider);
         fadeAtt     = std::make_unique<SliderAtt> (proc.apvts, "fade",      fadeSlider);
@@ -1237,6 +1435,14 @@ public:
         minSilAtt   = std::make_unique<SliderAtt> (proc.apvts, "minsil",    minSilSlider);
         // Attachments de los botones ocultos ya no se crean para no mostrarlos, pero el parametro queda en true
         autoStopAtt = std::make_unique<ButtonAtt> (proc.apvts, "autostop",  autoStopBtn);
+        isoEnableAtt    = std::make_unique<ButtonAtt> (proc.apvts, "isoenable",  isoEnableBtn);
+        isoAttenModeAtt = std::make_unique<ButtonAtt> (proc.apvts, "isoatten",   isoAttenModeBtn);
+        isoThreshAtt    = std::make_unique<SliderAtt> (proc.apvts, "isothresh",  isoThreshSlider);
+        isoAttenDbAtt   = std::make_unique<SliderAtt> (proc.apvts, "isoattendb", isoAttenDbSlider);
+        forceAutoBtn.onClick    = [this] { const int s = wave.getSelectedSection(); if (s >= 0) proc.setSectionOverride (s, kOvAuto); };
+        forceLevelBtn.onClick   = [this] { const int s = wave.getSelectedSection(); if (s >= 0) proc.setSectionOverride (s, kOvLevel); };
+        forceIsolateBtn.onClick = [this] { const int s = wave.getSelectedSection(); if (s >= 0) proc.setSectionOverride (s, kOvIsolate); };
+        forceKeepBtn.onClick    = [this] { const int s = wave.getSelectedSection(); if (s >= 0) proc.setSectionOverride (s, kOvKeep); };
         captureBtn.onClick = [this]
         {
             proc.startCapture();
@@ -1284,8 +1490,8 @@ public:
         addChildComponent (confirm);
         addChildComponent (licenseBox);
         setResizable (true, true);
-        setResizeLimits (560, 300, 2400, 1200);
-        setSize (800, 400);
+        setResizeLimits (560, 360, 2400, 1200);
+        setSize (800, 458);
         updateLanguage();
         startTimerHz (10);
 
@@ -1301,7 +1507,7 @@ public:
         stopTimer();
         setLookAndFeel (nullptr);
     }
-        void paint (juce::Graphics& g) override
+    void paint (juce::Graphics& g) override
     {
         g.fillAll (juce::Colour (0xff101317));
 
@@ -1357,6 +1563,21 @@ public:
         }
         layoutRow (row4, { { &zoomOutBtn, 0.8f }, { &zoomInBtn, 0.8f }, { &fitBtn, 0.9f },
                            { &autoStopBtn, 2.2f } }, 6);
+        auto row5 = r.removeFromTop (24); r.removeFromTop (4);
+        auto row6 = r.removeFromTop (24); r.removeFromTop (6);
+        {
+            auto cell = row5.removeFromLeft (150);
+            isoEnableBtn.setBounds (cell);
+            row5.removeFromLeft (10);
+            auto threshArea = row5.removeFromLeft (230);
+            placeLabelled (threshArea, isoThreshLabel, isoThreshSlider, 120);
+            row5.removeFromLeft (10);
+            isoAttenModeBtn.setBounds (row5.removeFromLeft (90));
+            row5.removeFromLeft (10);
+            placeLabelled (row5, isoAttenDbLabel, isoAttenDbSlider, 76);
+        }
+        layoutRow (row6, { { &forceAutoBtn, 1.0f }, { &forceLevelBtn, 1.0f },
+                           { &forceIsolateBtn, 1.0f }, { &forceKeepBtn, 1.0f } }, 6);
         wave.setBounds (r);
         confirm.setBounds (getLocalBounds());
         licenseBox.setBounds (getLocalBounds());
@@ -1382,7 +1603,14 @@ private:
             targetLabel.setText ("Target Level", juce::dontSendNotification);
             fadeLabel.setText ("Crossfade", juce::dontSendNotification);
             threshLabel.setText ("Silence Threshold", juce::dontSendNotification);
-            minSilLabel.setText ("Sensitivity", juce::dontSendNotification);
+            minSilLabel.setText ("Min Silence", juce::dontSendNotification);
+            isoEnableBtn.setButtonText ("Isolation Mode");
+            isoThreshLabel.setText ("Isolation Threshold", juce::dontSendNotification);
+            isoAttenDbLabel.setText ("Attenuation", juce::dontSendNotification);
+            forceAutoBtn.setButtonText ("Automatic");
+            forceLevelBtn.setButtonText ("Level");
+            forceIsolateBtn.setButtonText ("Isolate");
+            forceKeepBtn.setButtonText ("Keep");
         }
         else
         {
@@ -1399,7 +1627,14 @@ private:
             targetLabel.setText ("Nivel objetivo", juce::dontSendNotification);
             fadeLabel.setText ("Crossfade", juce::dontSendNotification);
             threshLabel.setText ("Umbral silencio", juce::dontSendNotification);
-            minSilLabel.setText (T ("Sensibilidad"), juce::dontSendNotification);
+            minSilLabel.setText (T ("Silencio mín."), juce::dontSendNotification);
+            isoEnableBtn.setButtonText (T ("Modo aislamiento"));
+            isoThreshLabel.setText (T ("Umbral aislamiento"), juce::dontSendNotification);
+            isoAttenDbLabel.setText (T ("Atenuación"), juce::dontSendNotification);
+            forceAutoBtn.setButtonText (T ("Automático"));
+            forceLevelBtn.setButtonText (T ("Nivelar"));
+            forceIsolateBtn.setButtonText (T ("Aislar"));
+            forceKeepBtn.setButtonText (T ("Mantener"));
         }
     }
     static void layoutRow (juce::Rectangle<int> row,
@@ -1431,7 +1666,6 @@ private:
         licenseBtn.setButtonText (activated ? T ("Activado ✓") : T ("Activar"));
         licenseBtn.setColour (juce::TextButton::buttonColourId,
                               activated ? juce::Colour (0xff2e7d32) : juce::Colour (0xff9b2226));
-                licenseBtn.setEnabled (! activated);
         juce::String txt;
         if (capturing)
             txt = isEnglish ? T ("● Recording... (Space to pause)") : T ("● Grabando... (Espacio para pausar)");
@@ -1452,6 +1686,30 @@ private:
         splitBtn.setEnabled (hasData && activated);
         undoBtn.setEnabled (proc.canUndo() && activated);
         redoBtn.setEnabled (proc.canRedo() && activated);
+
+        // Modo aislamiento: texto del switch Dejar igual/Atenuar, y botones de forzar
+        // seccion (activos solo si hay una seccion elegida con Alt+click)
+        const bool attenMode = isoAttenModeBtn.getToggleState();
+        isoAttenModeBtn.setButtonText (attenMode ? (isEnglish ? "Attenuate" : T ("Atenuar"))
+                                                  : (isEnglish ? "Keep as-is" : T ("Dejar igual")));
+        const int  sel      = wave.getSelectedSection();
+        const bool isoOn    = proc.isIsolationEnabled();
+        const bool canForce = sel >= 0 && isoOn && activated;
+        for (auto* b : { &forceAutoBtn, &forceLevelBtn, &forceIsolateBtn, &forceKeepBtn })
+            b->setEnabled (canForce);
+        const auto highlight = [this] (juce::TextButton& b, bool on)
+        {
+            b.setColour (juce::TextButton::buttonColourId,
+                         on ? juce::Colour (0xff3a7bd5) : lnf.findColour (juce::TextButton::buttonColourId));
+        };
+        const auto ov  = proc.getSectionOverrides();
+        const int8_t cur = (sel >= 0 && sel < (int) ov.size()) ? ov[(size_t) sel] : (int8_t) kOvAuto;
+        highlight (forceAutoBtn,    sel >= 0 && cur == kOvAuto);
+        highlight (forceLevelBtn,   sel >= 0 && cur == kOvLevel);
+        highlight (forceIsolateBtn, sel >= 0 && cur == kOvIsolate);
+        highlight (forceKeepBtn,    sel >= 0 && cur == kOvKeep);
+        if (! isoOn && sel >= 0)
+            wave.clearSelectedSection();
     }
     juce::LookAndFeel_V4 lnf;
     NivelPluginProcessor& proc;
@@ -1462,12 +1720,20 @@ private:
     juce::ToggleButton applyBtn, zeroBtn, followBtn;
     juce::Slider targetSlider, fadeSlider, threshSlider, minSilSlider;
     juce::Label targetLabel, fadeLabel, threshLabel, minSilLabel;
+    // Modo aislamiento (opcional, fila nueva - no se toco nada del layout anterior)
+    juce::ToggleButton isoEnableBtn;
+    juce::Slider isoThreshSlider, isoAttenDbSlider;
+    juce::Label isoThreshLabel, isoAttenDbLabel;
+    juce::TextButton isoAttenModeBtn;
+    juce::TextButton forceAutoBtn, forceLevelBtn, forceIsolateBtn, forceKeepBtn;
     WaveformView wave;
     ConfirmOverlay confirm;
     nivel::LicenseDialogComponent licenseBox;
     bool isEnglish = false;
     std::unique_ptr<SliderAtt> targetAtt, fadeAtt, threshAtt, minSilAtt;
     std::unique_ptr<ButtonAtt> autoStopAtt;
+    std::unique_ptr<ButtonAtt> isoEnableAtt, isoAttenModeAtt;
+    std::unique_ptr<SliderAtt> isoThreshAtt, isoAttenDbAtt;
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (NivelPluginEditor)
 };
 

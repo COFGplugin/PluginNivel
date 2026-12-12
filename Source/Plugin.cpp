@@ -349,6 +349,7 @@ public:
         lastCaptureIdx.store (-1);
         cuts.clear();
         sectionOverride.assign (1, kOvAuto);
+        sectionDead.assign (1, 0);
         cutsDirty = false;
         undoStack.clear();
         redoStack.clear();
@@ -378,6 +379,7 @@ public:
         lastCaptureIdx.store (-1);
         cuts.clear();
         sectionOverride.assign (1, kOvAuto);
+        sectionDead.assign (1, 0);
         cutsDirty = false;
         undoStack.clear();
         redoStack.clear();
@@ -414,14 +416,12 @@ public:
         const double targetLin = juce::Decibels::decibelsToGain ((double) targetParam->load());
         if (sectionOverride.size() != (size_t) m.count)
             sectionOverride.assign ((size_t) m.count, kOvAuto);
+        if (sectionDead.size() != (size_t) m.count)
+            sectionDead.assign ((size_t) m.count, 0);
         const bool   isoEnabled   = isoEnableParam->load() > 0.5f;
         const double isoThreshLin = juce::Decibels::decibelsToGain ((double) isoThreshParam->load());
-        // Para no borrar lo que "Aplicar" ya haya puesto en una seccion aislada,
-        // guardamos el mapa de ganancias anterior: si "Nivelar" se vuelve a correr
-        // (p.ej. porque cambiaste el Nivel objetivo), lo aislado queda intacto en
-        // vez de resetearse a 1.0 - "Nivelar" sencillamente no toca esa seccion.
-        const GainMap oldMap = getGainMapCopy();
-        const bool haveOldMap = (oldMap.count == m.count);
+        const bool   isoAttenMode = isoAttenParam->load() > 0.5f; // true = Atenuar, false = Dejar igual
+        const double isoAttenLin  = juce::Decibels::decibelsToGain ((double) isoAttenDbParam->load());
         for (int k = 0; k < m.count; ++k)
         {
             const int64_t s = b[(size_t) k], e = b[(size_t) k + 1];
@@ -445,12 +445,18 @@ public:
                 m.gain[k] = (k > 0) ? m.gain[k - 1] : 1.0f;
                 continue;
             }
-            const bool isolated = isoEnabled && (peak <= (float) isoThreshLin);
-            if (isolated)
-                // "Nivelar" no toca lo que esta bajo el umbral: eso es trabajo de
-                // "Aplicar". Si ya se habia aplicado algo antes, se conserva tal
-                // cual (no se resetea a 1.0 solo por volver a darle "Nivelar").
-                m.gain[k] = haveOldMap ? oldMap.gain[k] : 1.0f;
+            // Si hoy esta bajo el umbral (con Modo aislamiento encendido), queda
+            // marcada como aislada PARA SIEMPRE ("murio"): una vez atenuada, ya no
+            // la vuelve a nivelar ni a revivir al nivel original, ni siquiera si
+            // despues apagas Modo aislamiento, subes el umbral o cambias la
+            // sensibilidad y vuelves a dividir. Solo "Mantener"/"Igual al
+            // anterior", Deshacer o una division nueva la liberan.
+            if (isoEnabled && peak <= (float) isoThreshLin)
+                sectionDead[(size_t) k] = 1;
+            if (sectionDead[(size_t) k] != 0)
+                // Lo aislado se atenua (o se deja igual) segun la configuracion
+                // actual de Modo aislamiento - igual que haria "Aplicar".
+                m.gain[k] = isoAttenMode ? (float) isoAttenLin : 1.0f;
             else
                 m.gain[k] = (peak > kSilenceFloor) ? (float) (targetLin / (double) peak) : 1.0f;
         }
@@ -490,6 +496,8 @@ public:
         const int newCount = (int) b.size() - 1;
         if (sectionOverride.size() != (size_t) newCount)
             sectionOverride.assign ((size_t) newCount, kOvAuto);
+        if (sectionDead.size() != (size_t) newCount)
+            sectionDead.assign ((size_t) newCount, 0);
         const GainMap oldMap = getGainMapCopy();
         const bool haveOldMap = (oldMap.count == newCount);
         GainMap m;
@@ -521,8 +529,9 @@ public:
                 m.gain[k] = haveOldMap ? oldMap.gain[k] : 1.0f;
                 continue;
             }
-            const bool isolated = isoEnabled && (peak <= (float) isoThreshLin);
-            if (isolated)
+            if (isoEnabled && peak <= (float) isoThreshLin)
+                sectionDead[(size_t) k] = 1; // queda marcada como aislada para siempre (ver analyze())
+            if (sectionDead[(size_t) k] != 0)
                 m.gain[k] = isoAttenMode ? (float) isoAttenLin : 1.0f;
             else
                 // Arriba del umbral: eso es trabajo de "Nivelar", no de "Aplicar".
@@ -586,6 +595,11 @@ public:
             c = snapToZeroCrossing (c);
         normaliseCuts (len);
         sectionOverride.assign (cuts.size() + 1, kOvAuto); // dividir de nuevo borra los forzados, igual que las divisiones manuales
+        // Lo "muerto" (aislado/atenuado) no sobrevive a una division nueva por
+        // indice - pero la proxima vez que se analice, cualquier seccion que siga
+        // bajo el umbral se vuelve a marcar como muerta de inmediato (mismo
+        // audio, mismo umbral), asi que en la practica no "revive" nada.
+        sectionDead.assign (cuts.size() + 1, 0);
         cutsDirty = true;
         ++revision;
     }
@@ -599,6 +613,7 @@ public:
         cuts.push_back (pos);
         std::sort (cuts.begin(), cuts.end());
         sectionOverride.assign (cuts.size() + 1, kOvAuto);
+        sectionDead.assign (cuts.size() + 1, 0);
         cutsDirty = true;
         ++revision;
     }
@@ -610,6 +625,7 @@ public:
         pushUndo();
         cuts.erase (cuts.begin() + i);
         sectionOverride.assign (cuts.size() + 1, kOvAuto);
+        sectionDead.assign (cuts.size() + 1, 0);
         cutsDirty = true;
         ++revision;
     }
@@ -697,7 +713,45 @@ public:
             return;
         pushUndo();
         sectionOverride[(size_t) k] = state;
-        cutsDirty = true; // como con cualquier edicion de secciones, hace falta volver a "Analizar"
+        if (k < (int) sectionDead.size())
+            sectionDead[(size_t) k] = 0; // override manual: libera la marca de "muerta"
+        // Efecto inmediato con solo tocar el boton (alt+clic para seleccionar la
+        // seccion y luego "Igual al anterior" o "Mantener"): no hace falta volver
+        // a darle "Nivelar" ni "Aplicar" para que se escuche el cambio - ni
+        // siquiera si todavia no se le ha dado "Nivelar"/"Aplicar" una sola vez
+        // a esta captura (antes se quedaba sin efecto audible hasta la proxima
+        // vez que se analizara; ahora arma un mapa de ganancias ahi mismo).
+        const int64_t len = captureLen.load();
+        GainMap m = getGainMapCopy();
+        if (m.count != (int) sectionOverride.size() && len > 0)
+        {
+            // No hay un mapa valido (o no coincide con las secciones actuales):
+            // se arma uno nuevo desde cero, a ganancia 1.0 (sin tocar) para
+            // todo lo que no sea esta seccion forzada.
+            std::vector<int64_t> b;
+            b.push_back (0);
+            b.insert (b.end(), cuts.begin(), cuts.end());
+            b.push_back (len);
+            m = GainMap{};
+            m.length = len;
+            m.count  = (int) b.size() - 1;
+            m.minLen = len;
+            for (int i = 0; i < m.count; ++i)
+            {
+                m.start[i] = b[(size_t) i];
+                m.minLen   = std::min (m.minLen, b[(size_t) i + 1] - b[(size_t) i]);
+                m.gain[i]  = 1.0f;
+            }
+        }
+        if (m.count > 0 && k < m.count)
+        {
+            if (state == kOvKeep)
+                m.gain[k] = 1.0f;
+            else if (state == kOvFollowPrev)
+                m.gain[k] = (k > 0) ? m.gain[k - 1] : 1.0f;
+            setGainMap (m, true);
+            cutsDirty = false;
+        }
         ++revision;
     }
 
@@ -780,6 +834,7 @@ public:
         for (int k = 1; k < m.count; ++k)
             cuts.push_back (m.start[k]);
         sectionOverride.assign (cuts.size() + 1, kOvAuto); // los forzados no se guardan en el proyecto, por simplicidad
+        sectionDead.assign (cuts.size() + 1, 0);
         undoStack.clear();
         redoStack.clear();
         setGainMap (m, true);
@@ -795,6 +850,7 @@ private:
     {
         std::vector<int64_t> cuts;
         std::vector<int8_t>  overrides;
+        std::vector<uint8_t> dead;
         GainMap map;
         bool analyzed = false;
         bool dirty = false;
@@ -804,6 +860,7 @@ private:
         Snapshot s;
         s.cuts      = cuts;
         s.overrides = sectionOverride;
+        s.dead      = sectionDead;
         s.map       = getGainMapCopy();
         s.analyzed  = analyzed.load();
         s.dirty     = cutsDirty;
@@ -822,6 +879,9 @@ private:
         sectionOverride = s.overrides;
         if (sectionOverride.size() != cuts.size() + 1)
             sectionOverride.assign (cuts.size() + 1, kOvAuto);
+        sectionDead = s.dead;
+        if (sectionDead.size() != cuts.size() + 1)
+            sectionDead.assign (cuts.size() + 1, 0);
         setGainMap (s.map, s.analyzed);
         cutsDirty = s.dirty;
         ++revision;
@@ -873,6 +933,14 @@ private:
     std::vector<float> capture;
     std::vector<int64_t> cuts;
     std::vector<int8_t> sectionOverride { kOvAuto }; // 1 por seccion: kOvAuto/kOvFollowPrev/kOvKeep
+    // 1 por seccion: una vez que una seccion quedo clasificada como aislada
+    // (bajo el umbral, con Modo aislamiento encendido) y se le aplico la
+    // atenuacion/"dejar igual", queda marcada aqui de forma permanente - "ya
+    // murio" - y "Nivelar" no la vuelve a nivelar ni a revivir al nivel
+    // original nunca mas, ni siquiera si despues apagas Modo aislamiento,
+    // subes el umbral o cambias la sensibilidad. Solo se borra con "Mantener"/
+    // "Igual al anterior" (override manual), Deshacer, o al volver a dividir.
+    std::vector<uint8_t> sectionDead { 0 };
     bool cutsDirty = false;
     std::vector<Snapshot> undoStack, redoStack;
     std::atomic<bool>     capturing { false };

@@ -132,7 +132,7 @@ public:
             NormalisableRange<float> (-90.0f, -10.0f, 1.0f), -40.0f,
             AudioParameterFloatAttributes().withLabel ("dBFS")));
         layout.add (std::make_unique<AudioParameterFloat> (
-            ParameterID { "minsil", 1 }, "Silencio minimo",
+            ParameterID { "minsil", 1 }, "Sensibilidad",
             NormalisableRange<float> (20.0f, 1000.0f, 10.0f), 150.0f,
             AudioParameterFloatAttributes().withLabel ("ms")));
         layout.add (std::make_unique<AudioParameterBool> (
@@ -235,6 +235,14 @@ public:
                 int64_t idx = hostPos - captureStartHost.load();
                 if (idx < 0)
                     return;
+                // Si veniamos grabando de forma continua, un micro-salto en la
+                // posicion que reporta el host (jitter de driver/DAW de unas pocas
+                // muestras) no debe dejar un hueco de silencio real en la captura:
+                // seguimos de forma secuencial en vez de saltar. Un salto grande
+                // (una busqueda real del usuario) si se respeta.
+                const int64_t expected = lastCaptureIdx.load();
+                if (expected >= 0 && std::abs (idx - expected) <= kJitterGuardSamples)
+                    idx = expected;
                 float* cap = capture.data();
                 for (int i = 0; i < n; ++i)
                 {
@@ -245,10 +253,12 @@ public:
                 const int64_t end = std::min<int64_t> (idx + n, capMax);
                 if (end > captureLen.load())
                     captureLen.store (end);
+                lastCaptureIdx.store (idx + n);
                 if (idx + n >= capMax)
                 {
                     capturing.store (false);
                     captureArmed.store (false);
+                    lastCaptureIdx.store (-1);
                 }
                 return;
             }
@@ -256,6 +266,7 @@ public:
             {
                 capturing.store (false);
                 captureArmed.store (false);
+                lastCaptureIdx.store (-1);
                 ++revision;
                 return;
             }
@@ -324,6 +335,7 @@ public:
         {
             capturing.store (false);
             captureArmed.store (true);
+            lastCaptureIdx.store (-1);
             ++revision;
             return;
         }
@@ -332,6 +344,7 @@ public:
         captureLen.store (0);
         hasStart.store (false);
         seqPos.store (0);
+        lastCaptureIdx.store (-1);
         cuts.clear();
         sectionOverride.assign (1, kOvAuto);
         cutsDirty = false;
@@ -349,6 +362,7 @@ public:
     {
         capturing.store (false);
         captureArmed.store (false);
+        lastCaptureIdx.store (-1);
         ++revision;
     }
 
@@ -359,6 +373,7 @@ public:
         captureLen.store (0);
         hasStart.store (false);
         seqPos.store (0);
+        lastCaptureIdx.store (-1);
         cuts.clear();
         sectionOverride.assign (1, kOvAuto);
         cutsDirty = false;
@@ -781,6 +796,10 @@ private:
     std::atomic<int64_t>  captureLen { 0 };
     std::atomic<int64_t>  captureStartHost { 0 };
     std::atomic<int64_t>  seqPos { 0 };
+    // Guarda contra micro-saltos en la posicion que reporta el host durante una
+    // captura continua (jitter de driver/DAW): -1 = no hay una racha en curso.
+    std::atomic<int64_t>  lastCaptureIdx { -1 };
+    static constexpr int64_t kJitterGuardSamples = 32;
     std::atomic<int64_t>  playheadIdx { kNoPlayhead };
     std::atomic<double>   currentSR { 48000.0 };
     std::atomic<double>   captureSR { 0.0 };
@@ -1205,20 +1224,11 @@ private:
         const float x0 = (float) area.getX() + 6.0f, x1 = (float) area.getRight() - 6.0f;
         if (x1 > x0)
         {
-            for (int i = 3; i >= 1; --i)
-            {
-                g.setColour (juce::Colour (0xffff5252).withAlpha (0.12f * (float) i));
-                g.drawLine (x0, y, x1, y, 1.0f + (float) i * 2.0f);
-            }
-            juce::ColourGradient grad (juce::Colour (0xffff8a60), x0, y, juce::Colour (0xffff5252), x1, y, false);
-            g.setGradientFill (grad);
-            g.drawLine (x0, y, x1, y, 2.0f);
+            // Linea delgada (mismo grosor que las lineas de division/cortes) y
+            // segmentada, con los segmentos bien juntos uno del otro.
+            static const float dash[] = { 3.0f, 2.0f };
             g.setColour (juce::Colour (0xffff5252));
-            g.fillEllipse (x0 - 4.0f, y - 4.0f, 8.0f, 8.0f);
-            g.fillEllipse (x1 - 4.0f, y - 4.0f, 8.0f, 8.0f);
-            g.setColour (juce::Colour (0xff15181c));
-            g.drawEllipse (x0 - 4.0f, y - 4.0f, 8.0f, 8.0f, 1.2f);
-            g.drawEllipse (x1 - 4.0f, y - 4.0f, 8.0f, 8.0f, 1.2f);
+            g.drawDashedLine (juce::Line<float> (x0, y, x1, y), dash, 2, 1.0f);
             const juce::String label = T ("Umbral de aislamiento ") + juce::String (proc.getIsolationThreshDb(), 0) + " dBFS";
             const juce::Font labelFont (11.0f);
             g.setFont (labelFont);
@@ -1413,7 +1423,7 @@ public:
         setupLabel (targetLabel, "Nivel objetivo");
         setupLabel (fadeLabel,   "Crossfade");
         setupLabel (threshLabel, "Umbral silencio");
-        setupLabel (minSilLabel, T ("Silencio mín."));
+        setupLabel (minSilLabel, T ("Sensibilidad"));
         // Modo aislamiento: checkbox + umbral + Dejar igual/Atenuar + atenuacion, todo en una fila nueva
         isoEnableBtn.setButtonText (T ("Modo aislamiento"));
         addAndMakeVisible (isoEnableBtn);
@@ -1421,8 +1431,10 @@ public:
         setupSlider (isoAttenDbSlider, " dB");
         setupLabel (isoThreshLabel, T ("Umbral aislamiento"));
         setupLabel (isoAttenDbLabel, T ("Atenuación"));
-        isoAttenModeBtn.setClickingTogglesState (true);
-        addAndMakeVisible (isoAttenModeBtn);
+        isoAttenBtn.setButtonText (T ("Atenuar"));
+        isoKeepBtn.setButtonText (T ("Dejar igual"));
+        addAndMakeVisible (isoAttenBtn);
+        addAndMakeVisible (isoKeepBtn);
         forceAutoBtn.setButtonText (T ("Automático"));
         forceLevelBtn.setButtonText (T ("Nivelar"));
         forceIsolateBtn.setButtonText (T ("Aislar"));
@@ -1437,9 +1449,24 @@ public:
         // Attachments de los botones ocultos ya no se crean para no mostrarlos, pero el parametro queda en true
         autoStopAtt = std::make_unique<ButtonAtt> (proc.apvts, "autostop",  autoStopBtn);
         isoEnableAtt    = std::make_unique<ButtonAtt> (proc.apvts, "isoenable",  isoEnableBtn);
-        isoAttenModeAtt = std::make_unique<ButtonAtt> (proc.apvts, "isoatten",   isoAttenModeBtn);
         isoThreshAtt    = std::make_unique<SliderAtt> (proc.apvts, "isothresh",  isoThreshSlider);
         isoAttenDbAtt   = std::make_unique<SliderAtt> (proc.apvts, "isoattendb", isoAttenDbSlider);
+        // Atenuar / Dejar igual: dos botones independientes en vez de un switch,
+        // los dos escriben directo el parametro booleano "isoatten".
+        isoAttenBtn.onClick = [this]
+        {
+            if (auto* param = proc.apvts.getParameter ("isoatten"))
+            {
+                param->beginChangeGesture(); param->setValueNotifyingHost (1.0f); param->endChangeGesture();
+            }
+        };
+        isoKeepBtn.onClick = [this]
+        {
+            if (auto* param = proc.apvts.getParameter ("isoatten"))
+            {
+                param->beginChangeGesture(); param->setValueNotifyingHost (0.0f); param->endChangeGesture();
+            }
+        };
         forceAutoBtn.onClick    = [this] { const int s = wave.getSelectedSection(); if (s >= 0) proc.setSectionOverride (s, kOvAuto); };
         forceLevelBtn.onClick   = [this] { const int s = wave.getSelectedSection(); if (s >= 0) proc.setSectionOverride (s, kOvLevel); };
         forceIsolateBtn.onClick = [this] { const int s = wave.getSelectedSection(); if (s >= 0) proc.setSectionOverride (s, kOvIsolate); };
@@ -1567,15 +1594,23 @@ public:
         auto row5 = r.removeFromTop (24); r.removeFromTop (4);
         auto row6 = r.removeFromTop (24); r.removeFromTop (6);
         {
-            auto cell = row5.removeFromLeft (150);
+            auto cell = row5.removeFromLeft (140);
             isoEnableBtn.setBounds (cell);
-            row5.removeFromLeft (10);
-            auto threshArea = row5.removeFromLeft (230);
-            placeLabelled (threshArea, isoThreshLabel, isoThreshSlider, 120);
-            row5.removeFromLeft (10);
-            isoAttenModeBtn.setBounds (row5.removeFromLeft (90));
-            row5.removeFromLeft (10);
-            placeLabelled (row5, isoAttenDbLabel, isoAttenDbSlider, 76);
+            row5.removeFromLeft (8);
+            // El umbral de aislamiento es el parametro mas importante de la fila:
+            // le damos bastante mas recorrido que a la atenuacion.
+            auto threshArea = row5.removeFromLeft (370);
+            placeLabelled (threshArea, isoThreshLabel, isoThreshSlider, 110);
+            row5.removeFromLeft (8);
+            {
+                auto btns = row5.removeFromLeft (114);
+                const int half = btns.getWidth() / 2;
+                isoAttenBtn.setBounds (btns.removeFromLeft (half));
+                btns.removeFromLeft (4);
+                isoKeepBtn.setBounds (btns);
+            }
+            row5.removeFromLeft (8);
+            placeLabelled (row5, isoAttenDbLabel, isoAttenDbSlider, 60);
         }
         layoutRow (row6, { { &forceAutoBtn, 1.0f }, { &forceLevelBtn, 1.0f },
                            { &forceIsolateBtn, 1.0f }, { &forceKeepBtn, 1.0f } }, 6);
@@ -1604,10 +1639,12 @@ private:
             targetLabel.setText ("Target Level", juce::dontSendNotification);
             fadeLabel.setText ("Crossfade", juce::dontSendNotification);
             threshLabel.setText ("Silence Threshold", juce::dontSendNotification);
-            minSilLabel.setText ("Min Silence", juce::dontSendNotification);
+            minSilLabel.setText ("Sensitivity", juce::dontSendNotification);
             isoEnableBtn.setButtonText ("Isolation Mode");
             isoThreshLabel.setText ("Isolation Threshold", juce::dontSendNotification);
             isoAttenDbLabel.setText ("Attenuation", juce::dontSendNotification);
+            isoAttenBtn.setButtonText ("Attenuate");
+            isoKeepBtn.setButtonText ("Keep as-is");
             forceAutoBtn.setButtonText ("Automatic");
             forceLevelBtn.setButtonText ("Level");
             forceIsolateBtn.setButtonText ("Isolate");
@@ -1628,10 +1665,12 @@ private:
             targetLabel.setText ("Nivel objetivo", juce::dontSendNotification);
             fadeLabel.setText ("Crossfade", juce::dontSendNotification);
             threshLabel.setText ("Umbral silencio", juce::dontSendNotification);
-            minSilLabel.setText (T ("Silencio mín."), juce::dontSendNotification);
+            minSilLabel.setText (T ("Sensibilidad"), juce::dontSendNotification);
             isoEnableBtn.setButtonText (T ("Modo aislamiento"));
             isoThreshLabel.setText (T ("Umbral aislamiento"), juce::dontSendNotification);
             isoAttenDbLabel.setText (T ("Atenuación"), juce::dontSendNotification);
+            isoAttenBtn.setButtonText (T ("Atenuar"));
+            isoKeepBtn.setButtonText (T ("Dejar igual"));
             forceAutoBtn.setButtonText (T ("Automático"));
             forceLevelBtn.setButtonText (T ("Nivelar"));
             forceIsolateBtn.setButtonText (T ("Aislar"));
@@ -1688,21 +1727,22 @@ private:
         undoBtn.setEnabled (proc.canUndo() && activated);
         redoBtn.setEnabled (proc.canRedo() && activated);
 
-        // Modo aislamiento: texto del switch Dejar igual/Atenuar, y botones de forzar
-        // seccion (activos solo si hay una seccion elegida con Alt+click)
-        const bool attenMode = isoAttenModeBtn.getToggleState();
-        isoAttenModeBtn.setButtonText (attenMode ? (isEnglish ? "Attenuate" : T ("Atenuar"))
-                                                  : (isEnglish ? "Keep as-is" : T ("Dejar igual")));
-        const int  sel      = wave.getSelectedSection();
-        const bool isoOn    = proc.isIsolationEnabled();
-        const bool canForce = sel >= 0 && isoOn && activated;
-        for (auto* b : { &forceAutoBtn, &forceLevelBtn, &forceIsolateBtn, &forceKeepBtn })
-            b->setEnabled (canForce);
+        // Modo aislamiento: resalta cual de los 2 botones Atenuar/Dejar igual esta
+        // activo, y los botones de forzar seccion (activos solo si hay una
+        // seccion elegida con Alt+click)
         const auto highlight = [this] (juce::TextButton& b, bool on)
         {
             b.setColour (juce::TextButton::buttonColourId,
                          on ? juce::Colour (0xff3a7bd5) : lnf.findColour (juce::TextButton::buttonColourId));
         };
+        const bool attenMode = proc.apvts.getRawParameterValue ("isoatten")->load() > 0.5f;
+        highlight (isoAttenBtn, attenMode);
+        highlight (isoKeepBtn, ! attenMode);
+        const int  sel      = wave.getSelectedSection();
+        const bool isoOn    = proc.isIsolationEnabled();
+        const bool canForce = sel >= 0 && isoOn && activated;
+        for (auto* b : { &forceAutoBtn, &forceLevelBtn, &forceIsolateBtn, &forceKeepBtn })
+            b->setEnabled (canForce);
         const auto ov  = proc.getSectionOverrides();
         const int8_t cur = (sel >= 0 && sel < (int) ov.size()) ? ov[(size_t) sel] : (int8_t) kOvAuto;
         highlight (forceAutoBtn,    sel >= 0 && cur == kOvAuto);
@@ -1725,7 +1765,7 @@ private:
     juce::ToggleButton isoEnableBtn;
     juce::Slider isoThreshSlider, isoAttenDbSlider;
     juce::Label isoThreshLabel, isoAttenDbLabel;
-    juce::TextButton isoAttenModeBtn;
+    juce::TextButton isoAttenBtn, isoKeepBtn;
     juce::TextButton forceAutoBtn, forceLevelBtn, forceIsolateBtn, forceKeepBtn;
     WaveformView wave;
     ConfirmOverlay confirm;
@@ -1733,7 +1773,7 @@ private:
     bool isEnglish = false;
     std::unique_ptr<SliderAtt> targetAtt, fadeAtt, threshAtt, minSilAtt;
     std::unique_ptr<ButtonAtt> autoStopAtt;
-    std::unique_ptr<ButtonAtt> isoEnableAtt, isoAttenModeAtt;
+    std::unique_ptr<ButtonAtt> isoEnableAtt;
     std::unique_ptr<SliderAtt> isoThreshAtt, isoAttenDbAtt;
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (NivelPluginEditor)
 };

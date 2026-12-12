@@ -475,6 +475,14 @@ public:
         const int64_t len = captureLen.load();
         if (len <= 0)
             return false;
+        pushUndo();
+        // Mismos cortes que usaria "Nivelar" (snap a cruce por cero + fusion de
+        // cortes demasiado pegados): si no se normalizan igual aqui, el numero de
+        // secciones puede no coincidir despues cuando se le de "Nivelar", y eso
+        // le hacia perder lo que "Aplicar" ya habia hecho.
+        for (auto& c : cuts)
+            c = snapToZeroCrossing (c);
+        normaliseCuts (len);
         std::vector<int64_t> b;
         b.push_back (0);
         b.insert (b.end(), cuts.begin(), cuts.end());
@@ -482,7 +490,6 @@ public:
         const int newCount = (int) b.size() - 1;
         if (sectionOverride.size() != (size_t) newCount)
             sectionOverride.assign ((size_t) newCount, kOvAuto);
-        pushUndo();
         const GainMap oldMap = getGainMapCopy();
         const bool haveOldMap = (oldMap.count == newCount);
         GainMap m;

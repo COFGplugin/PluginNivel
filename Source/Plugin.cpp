@@ -367,7 +367,7 @@ public:
         lastCaptureIdx.store (-1);
         cuts.clear();
         sectionOverride.assign (1, kOvAuto);
-        sectionDead.assign (1, 0);
+        deadRanges.clear(); // audio nuevo: lo "muerto" de la captura anterior ya no aplica
         cutsDirty = false;
         undoStack.clear();
         redoStack.clear();
@@ -397,7 +397,7 @@ public:
         lastCaptureIdx.store (-1);
         cuts.clear();
         sectionOverride.assign (1, kOvAuto);
-        sectionDead.assign (1, 0);
+        deadRanges.clear();
         cutsDirty = false;
         undoStack.clear();
         redoStack.clear();
@@ -406,6 +406,48 @@ public:
         bufferValid.store (false);
         captureSR.store (0.0);
         ++revision;
+    }
+
+    // Rangos de la captura (en muestras, tiempo absoluto - NO por indice de
+    // seccion) marcados como aislados/atenuados "para siempre": sobreviven a
+    // cambiar el umbral, la sensibilidad y volver a dividir, o apagar Modo
+    // aislamiento. Guardarlo por indice de seccion no servia porque al
+    // redividir (p.ej. subir la Sensibilidad) los indices y los limites de
+    // cada seccion cambian, y una seccion nueva mas ancha podia "tragarse" una
+    // zona ya muerta junto con audio nuevo mas fuerte, perdiendo la marca.
+    void markRangeDead (int64_t s, int64_t e)
+    {
+        if (e <= s) return;
+        deadRanges.emplace_back (s, e);
+        std::sort (deadRanges.begin(), deadRanges.end());
+        std::vector<std::pair<int64_t, int64_t>> merged;
+        for (auto& r : deadRanges)
+        {
+            if (! merged.empty() && r.first <= merged.back().second)
+                merged.back().second = std::max (merged.back().second, r.second);
+            else
+                merged.push_back (r);
+        }
+        deadRanges = std::move (merged);
+    }
+    void clearRangeDead (int64_t s, int64_t e)
+    {
+        if (e <= s) return;
+        std::vector<std::pair<int64_t, int64_t>> result;
+        for (auto& r : deadRanges)
+        {
+            if (r.second <= s || r.first >= e) { result.push_back (r); continue; }
+            if (r.first < s) result.emplace_back (r.first, s);
+            if (r.second > e) result.emplace_back (e, r.second);
+        }
+        deadRanges = std::move (result);
+    }
+    bool rangeOverlapsDead (int64_t s, int64_t e) const
+    {
+        for (auto& r : deadRanges)
+            if (r.first < e && r.second > s)
+                return true;
+        return false;
     }
 
     bool analyze()
@@ -434,8 +476,6 @@ public:
         const double targetLin = juce::Decibels::decibelsToGain ((double) targetParam->load());
         if (sectionOverride.size() != (size_t) m.count)
             sectionOverride.assign ((size_t) m.count, kOvAuto);
-        if (sectionDead.size() != (size_t) m.count)
-            sectionDead.assign ((size_t) m.count, 0);
         const bool   isoEnabled   = isoEnableParam->load() > 0.5f;
         const double isoThreshLin = juce::Decibels::decibelsToGain ((double) isoThreshParam->load());
         const bool   isoAttenMode = isoAttenParam->load() > 0.5f; // true = Atenuar, false = Dejar igual
@@ -463,18 +503,23 @@ public:
                 m.gain[k] = (k > 0) ? m.gain[k - 1] : 1.0f;
                 continue;
             }
-            // Si hoy esta bajo el umbral (con Modo aislamiento encendido), queda
-            // marcada como aislada PARA SIEMPRE ("murio"): una vez atenuada, ya no
-            // la vuelve a nivelar ni a revivir al nivel original, ni siquiera si
-            // despues apagas Modo aislamiento, subes el umbral o cambias la
-            // sensibilidad y vuelves a dividir. Solo "Mantener"/"Igual al
-            // anterior", Deshacer o una division nueva la liberan.
-            if (isoEnabled && peak <= (float) isoThreshLin)
-                sectionDead[(size_t) k] = 1;
-            if (sectionDead[(size_t) k] != 0)
+            // Si [s,e) ya se habia marcado como aislada antes (en CUALQUIER
+            // division anterior, no solo la actual), o si hoy mismo cae bajo el
+            // umbral (con Modo aislamiento encendido), queda (o se mantiene)
+            // marcada como aislada PARA SIEMPRE ("murio"): una vez atenuada, ya
+            // no la vuelve a nivelar ni a revivir al nivel original, ni siquiera
+            // si despues apagas Modo aislamiento, subes el umbral, cambias la
+            // sensibilidad y vuelves a dividir. Se guarda por posicion real en
+            // el audio (no por indice de seccion) para que sobreviva a volver a
+            // dividir. Solo "Mantener"/"Igual al anterior" o Deshacer la liberan.
+            const bool isDead = rangeOverlapsDead (s, e) || (isoEnabled && peak <= (float) isoThreshLin);
+            if (isDead)
+            {
+                markRangeDead (s, e);
                 // Lo aislado se atenua (o se deja igual) segun la configuracion
                 // actual de Modo aislamiento - igual que haria "Aplicar".
                 m.gain[k] = isoAttenMode ? (float) isoAttenLin : 1.0f;
+            }
             else
                 m.gain[k] = (peak > kSilenceFloor) ? (float) (targetLin / (double) peak) : 1.0f;
         }
@@ -514,8 +559,6 @@ public:
         const int newCount = (int) b.size() - 1;
         if (sectionOverride.size() != (size_t) newCount)
             sectionOverride.assign ((size_t) newCount, kOvAuto);
-        if (sectionDead.size() != (size_t) newCount)
-            sectionDead.assign ((size_t) newCount, 0);
         const GainMap oldMap = getGainMapCopy();
         const bool haveOldMap = (oldMap.count == newCount);
         GainMap m;
@@ -547,10 +590,15 @@ public:
                 m.gain[k] = haveOldMap ? oldMap.gain[k] : 1.0f;
                 continue;
             }
-            if (isoEnabled && peak <= (float) isoThreshLin)
-                sectionDead[(size_t) k] = 1; // queda marcada como aislada para siempre (ver analyze())
-            if (sectionDead[(size_t) k] != 0)
+            // Igual que en analyze(): una vez aislada (hoy, o en cualquier
+            // division anterior) queda marcada para siempre por posicion real
+            // en el audio, no por indice de seccion.
+            const bool isDead = rangeOverlapsDead (s, e) || (isoEnabled && peak <= (float) isoThreshLin);
+            if (isDead)
+            {
+                markRangeDead (s, e);
                 m.gain[k] = isoAttenMode ? (float) isoAttenLin : 1.0f;
+            }
             else
                 // Arriba del umbral: eso es trabajo de "Nivelar", no de "Aplicar".
                 // Se deja como estaba (1.0 si todavia no se ha nivelado nada).
@@ -613,11 +661,10 @@ public:
             c = snapToZeroCrossing (c);
         normaliseCuts (len);
         sectionOverride.assign (cuts.size() + 1, kOvAuto); // dividir de nuevo borra los forzados, igual que las divisiones manuales
-        // Lo "muerto" (aislado/atenuado) no sobrevive a una division nueva por
-        // indice - pero la proxima vez que se analice, cualquier seccion que siga
-        // bajo el umbral se vuelve a marcar como muerta de inmediato (mismo
-        // audio, mismo umbral), asi que en la practica no "revive" nada.
-        sectionDead.assign (cuts.size() + 1, 0);
+        // OJO: deadRanges NO se borra aqui a proposito. Esta guardado por
+        // posicion real en el audio, no por indice de seccion, asi que vuelve a
+        // dividir (p.ej. subir la Sensibilidad) no debe revivir nada que ya
+        // habia quedado aislado/atenuado - eso es justo lo que se pidio.
         cutsDirty = true;
         ++revision;
     }
@@ -631,7 +678,6 @@ public:
         cuts.push_back (pos);
         std::sort (cuts.begin(), cuts.end());
         sectionOverride.assign (cuts.size() + 1, kOvAuto);
-        sectionDead.assign (cuts.size() + 1, 0);
         cutsDirty = true;
         ++revision;
     }
@@ -643,7 +689,6 @@ public:
         pushUndo();
         cuts.erase (cuts.begin() + i);
         sectionOverride.assign (cuts.size() + 1, kOvAuto);
-        sectionDead.assign (cuts.size() + 1, 0);
         cutsDirty = true;
         ++revision;
     }
@@ -731,8 +776,6 @@ public:
             return;
         pushUndo();
         sectionOverride[(size_t) k] = state;
-        if (k < (int) sectionDead.size())
-            sectionDead[(size_t) k] = 0; // override manual: libera la marca de "muerta"
         // Efecto inmediato con solo tocar el boton (alt+clic para seleccionar la
         // seccion y luego "Igual al anterior" o "Mantener"): no hace falta volver
         // a darle "Nivelar" ni "Aplicar" para que se escuche el cambio - ni
@@ -763,6 +806,11 @@ public:
         }
         if (m.count > 0 && k < m.count)
         {
+            // Override manual: libera la marca de "muerta" para la posicion real
+            // (en muestras) de esta seccion, no solo para el indice de hoy.
+            const int64_t s = m.start[k];
+            const int64_t e = (k + 1 < m.count) ? m.start[k + 1] : m.length;
+            clearRangeDead (s, e);
             if (state == kOvKeep)
                 m.gain[k] = 1.0f;
             else if (state == kOvFollowPrev)
@@ -852,7 +900,7 @@ public:
         for (int k = 1; k < m.count; ++k)
             cuts.push_back (m.start[k]);
         sectionOverride.assign (cuts.size() + 1, kOvAuto); // los forzados no se guardan en el proyecto, por simplicidad
-        sectionDead.assign (cuts.size() + 1, 0);
+        deadRanges.clear(); // lo "muerto" tampoco se guarda en el proyecto, por simplicidad
         undoStack.clear();
         redoStack.clear();
         setGainMap (m, true);
@@ -868,7 +916,7 @@ private:
     {
         std::vector<int64_t> cuts;
         std::vector<int8_t>  overrides;
-        std::vector<uint8_t> dead;
+        std::vector<std::pair<int64_t, int64_t>> dead;
         GainMap map;
         bool analyzed = false;
         bool dirty = false;
@@ -878,7 +926,7 @@ private:
         Snapshot s;
         s.cuts      = cuts;
         s.overrides = sectionOverride;
-        s.dead      = sectionDead;
+        s.dead      = deadRanges;
         s.map       = getGainMapCopy();
         s.analyzed  = analyzed.load();
         s.dirty     = cutsDirty;
@@ -897,9 +945,7 @@ private:
         sectionOverride = s.overrides;
         if (sectionOverride.size() != cuts.size() + 1)
             sectionOverride.assign (cuts.size() + 1, kOvAuto);
-        sectionDead = s.dead;
-        if (sectionDead.size() != cuts.size() + 1)
-            sectionDead.assign (cuts.size() + 1, 0);
+        deadRanges = s.dead;
         setGainMap (s.map, s.analyzed);
         cutsDirty = s.dirty;
         ++revision;
@@ -951,14 +997,15 @@ private:
     std::vector<float> capture;
     std::vector<int64_t> cuts;
     std::vector<int8_t> sectionOverride { kOvAuto }; // 1 por seccion: kOvAuto/kOvFollowPrev/kOvKeep
-    // 1 por seccion: una vez que una seccion quedo clasificada como aislada
-    // (bajo el umbral, con Modo aislamiento encendido) y se le aplico la
-    // atenuacion/"dejar igual", queda marcada aqui de forma permanente - "ya
-    // murio" - y "Nivelar" no la vuelve a nivelar ni a revivir al nivel
-    // original nunca mas, ni siquiera si despues apagas Modo aislamiento,
-    // subes el umbral o cambias la sensibilidad. Solo se borra con "Mantener"/
-    // "Igual al anterior" (override manual), Deshacer, o al volver a dividir.
-    std::vector<uint8_t> sectionDead { 0 };
+    // Rangos (en muestras, posicion real dentro de la captura) que alguna vez
+    // quedaron clasificados como aislados (bajo el umbral, con Modo aislamiento
+    // encendido) y se les aplico la atenuacion/"dejar igual": quedan marcados
+    // aqui de forma permanente - "ya murieron" - y "Nivelar"/"Aplicar" no los
+    // vuelven a nivelar ni a revivir al nivel original nunca mas, ni siquiera
+    // si despues apagas Modo aislamiento, subes el umbral, cambias la
+    // sensibilidad o vuelves a dividir. Solo se borra con "Mantener"/"Igual al
+    // anterior" (override manual, libera esa posicion) o con Deshacer.
+    std::vector<std::pair<int64_t, int64_t>> deadRanges;
     bool cutsDirty = false;
     std::vector<Snapshot> undoStack, redoStack;
     std::atomic<bool>     capturing { false };

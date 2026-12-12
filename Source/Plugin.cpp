@@ -146,13 +146,15 @@ public:
             ParameterID { "isoenable", 1 }, "Modo aislamiento", false));
         layout.add (std::make_unique<AudioParameterFloat> (
             ParameterID { "isothresh", 1 }, "Umbral de aislamiento",
-            NormalisableRange<float> (-90.0f, -10.0f, 1.0f), -24.0f,
+            // Mas recorrido hacia arriba (-5 en vez de -10) y en decimales, no solo enteros.
+            NormalisableRange<float> (-90.0f, -5.0f, 0.1f), -24.0f,
             AudioParameterFloatAttributes().withLabel ("dBFS")));
         layout.add (std::make_unique<AudioParameterBool> (
             ParameterID { "isoatten", 1 }, "Secciones aisladas: atenuar", true));
         layout.add (std::make_unique<AudioParameterFloat> (
             ParameterID { "isoattendb", 1 }, "Atenuacion de aislamiento",
-            NormalisableRange<float> (0.0f, 24.0f, 0.1f), 6.0f,
+            // Ahora en numeros negativos: representa directamente cuanto se baja (ej. -10 dB).
+            NormalisableRange<float> (-60.0f, 0.0f, 0.1f), -6.0f,
             AudioParameterFloatAttributes().withLabel ("dB")));
         return layout;
     }
@@ -415,7 +417,7 @@ public:
         const bool   isoEnabled   = isoEnableParam->load() > 0.5f;
         const double isoThreshLin = juce::Decibels::decibelsToGain ((double) isoThreshParam->load());
         const bool   isoAttenMode = isoAttenParam->load() > 0.5f; // true = Atenuar, false = Dejar igual
-        const double isoAttenLin  = juce::Decibels::decibelsToGain (-(double) isoAttenDbParam->load());
+        const double isoAttenLin  = juce::Decibels::decibelsToGain ((double) isoAttenDbParam->load());
         for (int k = 0; k < m.count; ++k)
         {
             const int64_t s = b[(size_t) k], e = b[(size_t) k + 1];
@@ -1008,7 +1010,10 @@ public:
         // (Automatico/Nivelar/Aislar/Mantener) con los botones del editor.
         if (e.mods.isAltDown() && proc.isIsolationEnabled() && e.y >= kRulerH)
         {
-            selectedSection = findSectionAt ((float) e.x);
+            const int k = findSectionAt ((float) e.x);
+            // Alt+click de nuevo sobre la seccion ya seleccionada la deselecciona
+            // (asi se puede corregir una seleccion hecha por error).
+            selectedSection = (k == selectedSection) ? -1 : k;
             repaint();
             return;
         }
@@ -1229,7 +1234,7 @@ private:
             static const float dash[] = { 3.0f, 2.0f };
             g.setColour (juce::Colour (0xffff5252));
             g.drawDashedLine (juce::Line<float> (x0, y, x1, y), dash, 2, 1.0f);
-            const juce::String label = T ("Umbral de aislamiento ") + juce::String (proc.getIsolationThreshDb(), 0) + " dBFS";
+            const juce::String label = T ("Umbral ") + juce::String (proc.getIsolationThreshDb(), 1) + " dBFS";
             const juce::Font labelFont (11.0f);
             g.setFont (labelFont);
             const int lw = juce::GlyphArrangement::getStringWidthInt (labelFont, label) + 14;
@@ -1283,9 +1288,14 @@ private:
             if (s0 >= len) break;
             if (s0 < 0) continue;
             if (s1 > len) s1 = len;
-            const int64_t stride = std::max<int64_t> (1, (s1 - s0) / 128);
+            // Recorrer TODAS las muestras de la columna (no un muestreo salteado):
+            // un salteo podia esconder un pico real (una transiente angosta caia
+            // justo entre dos puntos revisados), mostrando la onda mas baja de lo
+            // que en verdad es, y eso ya no coincidia con el pico real que usa
+            // analyze() para decidir si una seccion queda por encima o por debajo
+            // del umbral de aislamiento.
             float mn = cap[(size_t) s0], mx = mn;
-            for (int64_t j = s0; j < s1; j += stride)
+            for (int64_t j = s0; j < s1; ++j)
             {
                 const float v = cap[(size_t) j];
                 mn = std::min (mn, v);
@@ -1397,12 +1407,14 @@ public:
         langBtn.setButtonText ("ES | EN");
         infoBtn.setButtonText ("?");
         licenseBtn.setButtonText ("Activar");
-        autoStopBtn.setButtonText (T ("Detener captura al parar el host"));
         for (auto* b : { &captureBtn, &analyzeBtn, &splitBtn, &clearBtn, &undoBtn, &redoBtn,
                          &zoomOutBtn, &zoomInBtn, &fitBtn, &langBtn, &infoBtn, &licenseBtn })
             addAndMakeVisible (*b);
-        // OJO: applyBtn, zeroBtn, followBtn ya NO se muestran - siempre ON por dentro
-        addAndMakeVisible (autoStopBtn);
+        // OJO: applyBtn, zeroBtn, followBtn ya NO se muestran - siempre ON por dentro.
+        // "Detener captura al parar el host" tampoco se muestra mas (no se le encontro
+        // funcion util), pero el parametro "autostop" sigue existiendo por dentro con
+        // su valor por defecto (true), asi que el comportamiento de pausar/seguir el
+        // host no cambia.
         auto setupSlider = [this] (juce::Slider& s, const juce::String& suffix)
         {
             s.setSliderStyle (juce::Slider::LinearHorizontal);
@@ -1428,8 +1440,13 @@ public:
         isoEnableBtn.setButtonText (T ("Modo aislamiento"));
         addAndMakeVisible (isoEnableBtn);
         setupSlider (isoThreshSlider, " dBFS");
+        isoThreshSlider.setNumDecimalPlacesToDisplay (1); // antes solo permitia enteros
         setupSlider (isoAttenDbSlider, " dB");
-        setupLabel (isoThreshLabel, T ("Umbral aislamiento"));
+        // Atenuacion ya no muestra barra, solo la casilla editable: el "slider" se
+        // reduce a solo su casilla de texto (sin espacio para el track/thumb).
+        isoAttenDbSlider.setTextBoxStyle (juce::Slider::TextBoxLeft, false, 70, 20);
+        isoAttenDbSlider.setNumDecimalPlacesToDisplay (1);
+        setupLabel (isoThreshLabel, T ("Umbral"));
         setupLabel (isoAttenDbLabel, T ("Atenuación"));
         isoAttenBtn.setButtonText (T ("Atenuar"));
         isoKeepBtn.setButtonText (T ("Dejar igual"));
@@ -1447,7 +1464,6 @@ public:
         threshAtt   = std::make_unique<SliderAtt> (proc.apvts, "silthresh", threshSlider);
         minSilAtt   = std::make_unique<SliderAtt> (proc.apvts, "minsil",    minSilSlider);
         // Attachments de los botones ocultos ya no se crean para no mostrarlos, pero el parametro queda en true
-        autoStopAtt = std::make_unique<ButtonAtt> (proc.apvts, "autostop",  autoStopBtn);
         isoEnableAtt    = std::make_unique<ButtonAtt> (proc.apvts, "isoenable",  isoEnableBtn);
         isoThreshAtt    = std::make_unique<SliderAtt> (proc.apvts, "isothresh",  isoThreshSlider);
         isoAttenDbAtt   = std::make_unique<SliderAtt> (proc.apvts, "isoattendb", isoAttenDbSlider);
@@ -1589,28 +1605,34 @@ public:
             placeLabelled (a, threshLabel, threshSlider, 100);
             placeLabelled (row3, minSilLabel, minSilSlider, 100);
         }
-        layoutRow (row4, { { &zoomOutBtn, 0.8f }, { &zoomInBtn, 0.8f }, { &fitBtn, 0.9f },
-                           { &autoStopBtn, 2.2f } }, 6);
+        layoutRow (row4, { { &zoomOutBtn, 1.0f }, { &zoomInBtn, 1.0f }, { &fitBtn, 1.0f } }, 6);
         auto row5 = r.removeFromTop (24); r.removeFromTop (4);
         auto row6 = r.removeFromTop (24); r.removeFromTop (6);
         {
             auto cell = row5.removeFromLeft (140);
             isoEnableBtn.setBounds (cell);
             row5.removeFromLeft (8);
-            // El umbral de aislamiento es el parametro mas importante de la fila:
-            // le damos bastante mas recorrido que a la atenuacion.
-            auto threshArea = row5.removeFromLeft (370);
-            placeLabelled (threshArea, isoThreshLabel, isoThreshSlider, 110);
+            // La barra del umbral se redujo a la mitad (ya con el checkbox de
+            // "Modo aislamiento" activo, el nombre "Umbral" se entiende solo).
+            auto threshArea = row5.removeFromLeft (185);
+            placeLabelled (threshArea, isoThreshLabel, isoThreshSlider, 55);
             row5.removeFromLeft (8);
             {
-                auto btns = row5.removeFromLeft (114);
-                const int half = btns.getWidth() / 2;
-                isoAttenBtn.setBounds (btns.removeFromLeft (half));
+                // "Dejar igual" necesita mas ancho que "Atenuar" para que el texto
+                // quede al mismo tamano de letra en los dos botones.
+                auto btns = row5.removeFromLeft (154);
+                isoAttenBtn.setBounds (btns.removeFromLeft (55));
                 btns.removeFromLeft (4);
                 isoKeepBtn.setBounds (btns);
             }
             row5.removeFromLeft (8);
-            placeLabelled (row5, isoAttenDbLabel, isoAttenDbSlider, 60);
+            // Atenuacion ya no tiene barra, solo la casilla editable (en numeros
+            // negativos: cuantos dB se baja lo que quede por debajo del umbral).
+            {
+                auto cell2 = row5.removeFromLeft (150);
+                isoAttenDbLabel.setBounds (cell2.removeFromLeft (80));
+                isoAttenDbSlider.setBounds (cell2);
+            }
         }
         layoutRow (row6, { { &forceAutoBtn, 1.0f }, { &forceLevelBtn, 1.0f },
                            { &forceIsolateBtn, 1.0f }, { &forceKeepBtn, 1.0f } }, 6);
@@ -1635,13 +1657,12 @@ private:
             undoBtn.setButtonText ("Undo");
             redoBtn.setButtonText ("Redo");
             fitBtn.setButtonText ("Fit");
-            autoStopBtn.setButtonText ("Stop capture when host stops");
             targetLabel.setText ("Target Level", juce::dontSendNotification);
             fadeLabel.setText ("Crossfade", juce::dontSendNotification);
             threshLabel.setText ("Silence Threshold", juce::dontSendNotification);
             minSilLabel.setText ("Sensitivity", juce::dontSendNotification);
             isoEnableBtn.setButtonText ("Isolation Mode");
-            isoThreshLabel.setText ("Isolation Threshold", juce::dontSendNotification);
+            isoThreshLabel.setText ("Threshold", juce::dontSendNotification);
             isoAttenDbLabel.setText ("Attenuation", juce::dontSendNotification);
             isoAttenBtn.setButtonText ("Attenuate");
             isoKeepBtn.setButtonText ("Keep as-is");
@@ -1661,13 +1682,12 @@ private:
             undoBtn.setButtonText ("Deshacer");
             redoBtn.setButtonText ("Rehacer");
             fitBtn.setButtonText ("Ajustar");
-            autoStopBtn.setButtonText (T ("Detener captura al parar el host"));
             targetLabel.setText ("Nivel objetivo", juce::dontSendNotification);
             fadeLabel.setText ("Crossfade", juce::dontSendNotification);
             threshLabel.setText ("Umbral silencio", juce::dontSendNotification);
             minSilLabel.setText (T ("Sensibilidad"), juce::dontSendNotification);
             isoEnableBtn.setButtonText (T ("Modo aislamiento"));
-            isoThreshLabel.setText (T ("Umbral aislamiento"), juce::dontSendNotification);
+            isoThreshLabel.setText (T ("Umbral"), juce::dontSendNotification);
             isoAttenDbLabel.setText (T ("Atenuación"), juce::dontSendNotification);
             isoAttenBtn.setButtonText (T ("Atenuar"));
             isoKeepBtn.setButtonText (T ("Dejar igual"));
@@ -1756,7 +1776,6 @@ private:
     NivelPluginProcessor& proc;
     juce::TextButton captureBtn, analyzeBtn, splitBtn, clearBtn, undoBtn, redoBtn,
                      zoomOutBtn, zoomInBtn, fitBtn, langBtn, infoBtn, licenseBtn;
-    juce::ToggleButton autoStopBtn;
     // Estos existen pero ya NO se muestran: siempre ON por dentro
     juce::ToggleButton applyBtn, zeroBtn, followBtn;
     juce::Slider targetSlider, fadeSlider, threshSlider, minSilSlider;
@@ -1772,7 +1791,6 @@ private:
     nivel::LicenseDialogComponent licenseBox;
     bool isEnglish = false;
     std::unique_ptr<SliderAtt> targetAtt, fadeAtt, threshAtt, minSilAtt;
-    std::unique_ptr<ButtonAtt> autoStopAtt;
     std::unique_ptr<ButtonAtt> isoEnableAtt;
     std::unique_ptr<SliderAtt> isoThreshAtt, isoAttenDbAtt;
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (NivelPluginEditor)

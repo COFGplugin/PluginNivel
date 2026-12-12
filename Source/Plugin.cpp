@@ -462,18 +462,16 @@ public:
 
     // Boton "Aplicar" de Modo aislamiento: atenua (o deja igual, segun el switch)
     // unicamente las secciones que hoy quedan clasificadas como aisladas (bajo el
-    // umbral), sin tocar nada de lo que "Nivelar" ya calculo para las demas.
+    // umbral). A proposito NO requiere haberle dado "Nivelar" antes: el flujo real
+    // es aislar primero y nivelar despues (o al reves, las dos formas funcionan).
+    // Lo que "Aplicar" no toca (arriba del umbral, Igual al anterior, Mantener)
+    // se deja tal cual estaba (1.0 si todavia no se ha nivelado nada).
     bool applyIsolationAttenuation()
     {
         if (! license.isActivated())
             return false;
         if (! bufferValid.load())
             return false;
-        if (cutsDirty)
-            return false; // las secciones cambiaron: hay que darle "Nivelar" primero
-        GainMap m = getGainMapCopy();
-        if (m.count <= 0)
-            return false; // todavia no se ha nivelado nada
         const int64_t len = captureLen.load();
         if (len <= 0)
             return false;
@@ -481,27 +479,51 @@ public:
         b.push_back (0);
         b.insert (b.end(), cuts.begin(), cuts.end());
         b.push_back (len);
-        if ((int) b.size() - 1 != m.count)
-            return false; // las secciones no coinciden con el mapa actual
+        const int newCount = (int) b.size() - 1;
+        if (sectionOverride.size() != (size_t) newCount)
+            sectionOverride.assign ((size_t) newCount, kOvAuto);
         pushUndo();
+        const GainMap oldMap = getGainMapCopy();
+        const bool haveOldMap = (oldMap.count == newCount);
+        GainMap m;
+        m.length = len;
+        m.count  = newCount;
+        m.minLen = len;
         const bool   isoEnabled   = isoEnableParam->load() > 0.5f;
         const double isoThreshLin = juce::Decibels::decibelsToGain ((double) isoThreshParam->load());
         const bool   isoAttenMode = isoAttenParam->load() > 0.5f; // true = Atenuar, false = Dejar igual
         const double isoAttenLin  = juce::Decibels::decibelsToGain ((double) isoAttenDbParam->load());
         for (int k = 0; k < m.count; ++k)
         {
-            const int8_t ov = sectionOverride.size() == (size_t) m.count ? sectionOverride[(size_t) k] : kOvAuto;
-            if (ov == kOvKeep || ov == kOvFollowPrev)
-                continue; // estas dos quedan fuera del trabajo de "Aplicar"
             const int64_t s = b[(size_t) k], e = b[(size_t) k + 1];
             float peak = 0.0f;
             for (int64_t j = s; j < e; ++j)
                 peak = std::max (peak, std::abs (capture[(size_t) j]));
+            m.start[k] = s;
+            m.minLen   = std::min (m.minLen, e - s);
+
+            const int8_t ov = sectionOverride[(size_t) k];
+            if (ov == kOvKeep)
+            {
+                m.gain[k] = 1.0f;
+                continue;
+            }
+            if (ov == kOvFollowPrev)
+            {
+                // "Aplicar" no decide esto - se deja como estaba (lo calcula "Nivelar").
+                m.gain[k] = haveOldMap ? oldMap.gain[k] : 1.0f;
+                continue;
+            }
             const bool isolated = isoEnabled && (peak <= (float) isoThreshLin);
             if (isolated)
                 m.gain[k] = isoAttenMode ? (float) isoAttenLin : 1.0f;
+            else
+                // Arriba del umbral: eso es trabajo de "Nivelar", no de "Aplicar".
+                // Se deja como estaba (1.0 si todavia no se ha nivelado nada).
+                m.gain[k] = haveOldMap ? oldMap.gain[k] : 1.0f;
         }
         setGainMap (m, true);
+        cutsDirty = false;
         ++revision;
         return true;
     }
@@ -1522,7 +1544,10 @@ public:
         addAndMakeVisible (isoAttenDbEditor);
         setupLabel (isoThreshLabel, T ("Umbral"));
         setupLabel (isoAttenDbLabel, T ("Atenuación"));
-        isoAttenBtn.setButtonText (T ("Atenuar"));
+        // El chulito va pegado a la etiqueta "Atenuación" y no lleva texto propio
+        // (ya no es un boton "Atenuar" aparte) - ese chulito es lo que activa la
+        // casilla editable y el boton "Aplicar".
+        isoAttenBtn.setButtonText ({});
         isoKeepBtn.setButtonText (T ("Dejar igual"));
         isoApplyBtn.setButtonText (T ("Aplicar"));
         addAndMakeVisible (isoAttenBtn);
@@ -1694,11 +1719,13 @@ public:
             row5.removeFromLeft (gap);
             isoKeepBtn.setBounds (row5.removeFromLeft (80));
             row5.removeFromLeft (gap);
-            // El chulito de "Atenuar" ahora va pegado a "Atenuacion" (condicionado
-            // con "Dejar igual": uno apaga al otro), y "Aplicar" cierra la fila.
-            isoAttenBtn.setBounds (row5.removeFromLeft (80));
-            row5.removeFromLeft (6);
-            isoAttenDbLabel.setBounds (row5.removeFromLeft (75));
+            // El chulito va ANTES de la etiqueta "Atenuación" (es lo que activa la
+            // casilla editable y "Aplicar"), no un boton "Atenuar" aparte. Espacios
+            // parejos (8px) dentro de este grupito para que no se vea apretado.
+            isoAttenBtn.setBounds (row5.removeFromLeft (30));
+            row5.removeFromLeft (8);
+            isoAttenDbLabel.setBounds (row5.removeFromLeft (80));
+            row5.removeFromLeft (8);
             isoAttenDbEditor.setBounds (row5.removeFromLeft (60));
             row5.removeFromLeft (gap);
             isoApplyBtn.setBounds (row5.removeFromLeft (80));
@@ -1741,7 +1768,7 @@ private:
             isoEnableBtn.setButtonText ("Isolation Mode");
             isoThreshLabel.setText ("Threshold", juce::dontSendNotification);
             isoAttenDbLabel.setText ("Attenuation", juce::dontSendNotification);
-            isoAttenBtn.setButtonText ("Attenuate");
+            isoAttenBtn.setButtonText ({}); // checkbox sits right next to "Attenuation", no text of its own
             isoKeepBtn.setButtonText ("Keep as-is");
             isoApplyBtn.setButtonText ("Apply");
             forceFollowPrevBtn.setButtonText ("Same as previous");
@@ -1765,7 +1792,7 @@ private:
             isoEnableBtn.setButtonText (T ("Modo aislamiento"));
             isoThreshLabel.setText (T ("Umbral"), juce::dontSendNotification);
             isoAttenDbLabel.setText (T ("Atenuación"), juce::dontSendNotification);
-            isoAttenBtn.setButtonText (T ("Atenuar"));
+            isoAttenBtn.setButtonText ({}); // el chulito va pegado a "Atenuación", sin texto propio
             isoKeepBtn.setButtonText (T ("Dejar igual"));
             isoApplyBtn.setButtonText (T ("Aplicar"));
             forceFollowPrevBtn.setButtonText (T ("Igual al anterior"));

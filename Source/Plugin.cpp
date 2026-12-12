@@ -243,8 +243,26 @@ public:
                 // seguimos de forma secuencial en vez de saltar. Un salto grande
                 // (una busqueda real del usuario) si se respeta.
                 const int64_t expected = lastCaptureIdx.load();
-                if (expected >= 0 && std::abs (idx - expected) <= kJitterGuardSamples)
-                    idx = expected;
+                if (expected >= 0)
+                {
+                    // Antes solo se perdonaba un "jitter" minusculo (unas pocas
+                    // muestras). Pero se observo que, justo al arrancar una
+                    // captura, el host (p.ej. Luna/Pro Tools) a veces reporta
+                    // una posicion de transporte que en el primer par de
+                    // bloques no es perfectamente continua con la real (un
+                    // desfase de hasta varios cientos de muestras), y eso
+                    // dejaba un hueco de silencio real justo despues de la
+                    // transiente inicial (la primera onda capturada quedaba
+                    // "partida": transiente, hueco, y el resto de la onda).
+                    // Ahora seguimos de forma SECUENCIAL (sin huecos) salvo que
+                    // el salto sea realmente grande (una busqueda real del
+                    // usuario, no un desfase de arranque del host).
+                    const int64_t seekGuardSamples = std::max<int64_t> (
+                        kJitterGuardSamples,
+                        (int64_t) std::llround (kSeekGuardSeconds * currentSR.load()));
+                    if (std::abs (idx - expected) <= seekGuardSamples)
+                        idx = expected;
+                }
                 float* cap = capture.data();
                 for (int i = 0; i < n; ++i)
                 {
@@ -956,6 +974,10 @@ private:
     // captura continua (jitter de driver/DAW): -1 = no hay una racha en curso.
     std::atomic<int64_t>  lastCaptureIdx { -1 };
     static constexpr int64_t kJitterGuardSamples = 32;
+    // Umbral para distinguir un desfase de arranque/jitter del host (se ignora,
+    // se sigue grabando de forma secuencial) de una busqueda real del usuario
+    // (si el salto es mayor a esto, si se respeta y se salta en la captura).
+    static constexpr double  kSeekGuardSeconds = 0.25;
     std::atomic<int64_t>  playheadIdx { kNoPlayhead };
     std::atomic<double>   currentSR { 48000.0 };
     std::atomic<double>   captureSR { 0.0 };

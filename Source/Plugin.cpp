@@ -1220,8 +1220,9 @@ private:
             g.drawEllipse (x0 - 4.0f, y - 4.0f, 8.0f, 8.0f, 1.2f);
             g.drawEllipse (x1 - 4.0f, y - 4.0f, 8.0f, 8.0f, 1.2f);
             const juce::String label = T ("Umbral de aislamiento ") + juce::String (proc.getIsolationThreshDb(), 0) + " dBFS";
-            g.setFont (11.0f);
-            const int lw = g.getCurrentFont().getStringWidth (label) + 14;
+            const juce::Font labelFont (11.0f);
+            g.setFont (labelFont);
+            const int lw = juce::GlyphArrangement::getStringWidthInt (labelFont, label) + 14;
             juce::Rectangle<float> pill (x1 - (float) lw, y - 18.0f, (float) lw, 15.0f);
             g.setColour (juce::Colour (0xff1a0f12));
             g.fillRoundedRectangle (pill, 7.0f);

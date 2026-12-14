@@ -111,6 +111,8 @@ public:
         isoThreshParam  = apvts.getRawParameterValue ("isothresh");
         isoAttenParam   = apvts.getRawParameterValue ("isoatten");
         isoAttenDbParam = apvts.getRawParameterValue ("isoattendb");
+        nivelGateEnableParam = apvts.getRawParameterValue ("nivelgateenable");
+        nivelThreshParam     = apvts.getRawParameterValue ("nivelthresh");
     }
 
     static juce::AudioProcessorValueTreeState::ParameterLayout createLayout()
@@ -156,6 +158,21 @@ public:
             // Ahora en numeros negativos: representa directamente cuanto se baja (ej. -10 dB).
             NormalisableRange<float> (-60.0f, 0.0f, 0.1f), -6.0f,
             AudioParameterFloatAttributes().withLabel ("dB")));
+        // Segundo candado (linea azul): solo actua dentro de "Nivelar" (nunca en
+        // "Aplicar"), y solo se puede activar con Modo aislamiento encendido.
+        // Lo que caiga por debajo de ESTA linea tambien se trata como aislado
+        // (misma atenuacion/"Dejar igual" de arriba), aunque no haya caido bajo
+        // la linea roja. Como ninguna de las dos lineas toca las muestras
+        // crudas (solo la ganancia), lo que ya quedo "muerto" sigue teniendo un
+        // pico bajo para siempre, asi que mientras siga por debajo de
+        // CUALQUIERA de las dos lineas, "Nivelar" nunca lo vuelve a subir -
+        // sin depender de ninguna memoria/estado que se pierda al redividir.
+        layout.add (std::make_unique<AudioParameterBool> (
+            ParameterID { "nivelgateenable", 1 }, "Candado de nivelado (linea azul)", false));
+        layout.add (std::make_unique<AudioParameterFloat> (
+            ParameterID { "nivelthresh", 1 }, "Umbral de nivelado",
+            NormalisableRange<float> (-90.0f, -5.0f, 0.1f), -18.0f,
+            AudioParameterFloatAttributes().withLabel ("dBFS")));
         return layout;
     }
 
@@ -220,6 +237,47 @@ public:
         hostPlaying.store (playing);
         playheadIdx.store ((havePos && hasStart.load()) ? hostPos - captureStartHost.load()
                                                         : kNoPlayhead);
+
+        if (punchArmed.load())
+        {
+            if (havePos && playing && hasStart.load())
+            {
+                int64_t idx = hostPos - captureStartHost.load();
+                const int64_t ps = punchStart.load(), pe = punchEnd.load();
+                const int64_t expected = punchLastIdx.load();
+                if (expected >= 0)
+                {
+                    const int64_t seekGuardSamples = std::max<int64_t> (
+                        kJitterGuardSamples,
+                        (int64_t) std::llround (kSeekGuardSeconds * currentSR.load()));
+                    if (std::abs (idx - expected) <= seekGuardSamples)
+                        idx = expected;
+                }
+                float* cap = capture.data();
+                bool wroteAny = false;
+                for (int i = 0; i < n; ++i)
+                {
+                    const int64_t j = idx + i;
+                    if (j >= ps && j < pe && j >= 0 && j < capMax)
+                    {
+                        cap[j] = data[i];
+                        wroteAny = true;
+                    }
+                }
+                punchLastIdx.store (idx + n);
+                if (idx + n >= pe)
+                {
+                    // Se termino de regrabar todo el rango seleccionado.
+                    punchArmed.store (false);
+                    punchLastIdx.store (-1);
+                    ++revision;
+                }
+                else if (wroteAny)
+                    ++revision;
+                return; // mientras se regraba, no se reproduce el audio procesado (igual que una captura normal)
+            }
+            return;
+        }
 
         if (captureArmed.load())
         {
@@ -367,7 +425,6 @@ public:
         lastCaptureIdx.store (-1);
         cuts.clear();
         sectionOverride.assign (1, kOvAuto);
-        deadRanges.clear(); // audio nuevo: lo "muerto" de la captura anterior ya no aplica
         cutsDirty = false;
         undoStack.clear();
         redoStack.clear();
@@ -397,7 +454,6 @@ public:
         lastCaptureIdx.store (-1);
         cuts.clear();
         sectionOverride.assign (1, kOvAuto);
-        deadRanges.clear();
         cutsDirty = false;
         undoStack.clear();
         redoStack.clear();
@@ -406,48 +462,6 @@ public:
         bufferValid.store (false);
         captureSR.store (0.0);
         ++revision;
-    }
-
-    // Rangos de la captura (en muestras, tiempo absoluto - NO por indice de
-    // seccion) marcados como aislados/atenuados "para siempre": sobreviven a
-    // cambiar el umbral, la sensibilidad y volver a dividir, o apagar Modo
-    // aislamiento. Guardarlo por indice de seccion no servia porque al
-    // redividir (p.ej. subir la Sensibilidad) los indices y los limites de
-    // cada seccion cambian, y una seccion nueva mas ancha podia "tragarse" una
-    // zona ya muerta junto con audio nuevo mas fuerte, perdiendo la marca.
-    void markRangeDead (int64_t s, int64_t e)
-    {
-        if (e <= s) return;
-        deadRanges.emplace_back (s, e);
-        std::sort (deadRanges.begin(), deadRanges.end());
-        std::vector<std::pair<int64_t, int64_t>> merged;
-        for (auto& r : deadRanges)
-        {
-            if (! merged.empty() && r.first <= merged.back().second)
-                merged.back().second = std::max (merged.back().second, r.second);
-            else
-                merged.push_back (r);
-        }
-        deadRanges = std::move (merged);
-    }
-    void clearRangeDead (int64_t s, int64_t e)
-    {
-        if (e <= s) return;
-        std::vector<std::pair<int64_t, int64_t>> result;
-        for (auto& r : deadRanges)
-        {
-            if (r.second <= s || r.first >= e) { result.push_back (r); continue; }
-            if (r.first < s) result.emplace_back (r.first, s);
-            if (r.second > e) result.emplace_back (e, r.second);
-        }
-        deadRanges = std::move (result);
-    }
-    bool rangeOverlapsDead (int64_t s, int64_t e) const
-    {
-        for (auto& r : deadRanges)
-            if (r.first < e && r.second > s)
-                return true;
-        return false;
     }
 
     bool analyze()
@@ -480,6 +494,20 @@ public:
         const double isoThreshLin = juce::Decibels::decibelsToGain ((double) isoThreshParam->load());
         const bool   isoAttenMode = isoAttenParam->load() > 0.5f; // true = Atenuar, false = Dejar igual
         const double isoAttenLin  = juce::Decibels::decibelsToGain ((double) isoAttenDbParam->load());
+        // Candado 2 (linea azul): solo existe si Modo aislamiento esta
+        // encendido, y solo actua aqui en "Nivelar" (nunca en "Aplicar"). Es lo
+        // INVERSO de la roja: la roja atenua lo que esta POR DEBAJO de ella; la
+        // azul decide que SOLO se nivela (se sube al objetivo) lo que esta POR
+        // ENCIMA de ella. Lo que quede por debajo de la azul (y no fue
+        // atenuado ya por la roja) simplemente NO se toca - se queda con la
+        // ganancia que ya tenia (la del mapa anterior a este "Nivelar"), sea
+        // cual sea: si ya estaba atenuado por la roja en una pasada anterior,
+        // sigue atenuado; si nunca se habia tocado, se queda en su volumen
+        // crudo. Asi nunca lo "sube" de vuelta al nivel objetivo.
+        const bool   nivelGateOn    = isoEnabled && nivelGateEnableParam->load() > 0.5f;
+        const double nivelThreshLin = juce::Decibels::decibelsToGain ((double) nivelThreshParam->load());
+        const GainMap oldMap = getGainMapCopy();
+        const bool haveOldMap = (oldMap.count == m.count);
         for (int k = 0; k < m.count; ++k)
         {
             const int64_t s = b[(size_t) k], e = b[(size_t) k + 1];
@@ -503,25 +531,25 @@ public:
                 m.gain[k] = (k > 0) ? m.gain[k - 1] : 1.0f;
                 continue;
             }
-            // Si [s,e) ya se habia marcado como aislada antes (en CUALQUIER
-            // division anterior, no solo la actual), o si hoy mismo cae bajo el
-            // umbral (con Modo aislamiento encendido), queda (o se mantiene)
-            // marcada como aislada PARA SIEMPRE ("murio"): una vez atenuada, ya
-            // no la vuelve a nivelar ni a revivir al nivel original, ni siquiera
-            // si despues apagas Modo aislamiento, subes el umbral, cambias la
-            // sensibilidad y vuelves a dividir. Se guarda por posicion real en
-            // el audio (no por indice de seccion) para que sobreviva a volver a
-            // dividir. Solo "Mantener"/"Igual al anterior" o Deshacer la liberan.
-            const bool isDead = rangeOverlapsDead (s, e) || (isoEnabled && peak <= (float) isoThreshLin);
-            if (isDead)
+            // Se recalcula SIEMPRE en fresco contra los umbrales actuales
+            // (nada queda "pegado" de una division anterior).
+            if (isoEnabled && peak <= (float) isoThreshLin)
             {
-                markRangeDead (s, e);
-                // Lo aislado se atenua (o se deja igual) segun la configuracion
-                // actual de Modo aislamiento - igual que haria "Aplicar".
+                // ROJO: atenua (o deja igual) esta pasada, pase lo que pase.
                 m.gain[k] = isoAttenMode ? (float) isoAttenLin : 1.0f;
             }
+            else if (nivelGateOn && peak <= (float) nivelThreshLin)
+            {
+                // AZUL: por debajo de ella, "Nivelar" no sube nada - se queda
+                // tal como estaba (lo que ya hizo la roja en una pasada
+                // anterior, o crudo si nunca se habia tocado).
+                m.gain[k] = haveOldMap ? oldMap.gain[k] : 1.0f;
+            }
             else
+            {
+                // Por encima de la azul (o candado azul apagado): se nivela normal.
                 m.gain[k] = (peak > kSilenceFloor) ? (float) (targetLin / (double) peak) : 1.0f;
+            }
         }
         setGainMap (m, true);
         cutsDirty = false;
@@ -590,15 +618,9 @@ public:
                 m.gain[k] = haveOldMap ? oldMap.gain[k] : 1.0f;
                 continue;
             }
-            // Igual que en analyze(): una vez aislada (hoy, o en cualquier
-            // division anterior) queda marcada para siempre por posicion real
-            // en el audio, no por indice de seccion.
-            const bool isDead = rangeOverlapsDead (s, e) || (isoEnabled && peak <= (float) isoThreshLin);
-            if (isDead)
-            {
-                markRangeDead (s, e);
+            // Igual que en analyze(): se recalcula en fresco cada vez.
+            if (isoEnabled && peak <= (float) isoThreshLin)
                 m.gain[k] = isoAttenMode ? (float) isoAttenLin : 1.0f;
-            }
             else
                 // Arriba del umbral: eso es trabajo de "Nivelar", no de "Aplicar".
                 // Se deja como estaba (1.0 si todavia no se ha nivelado nada).
@@ -661,10 +683,6 @@ public:
             c = snapToZeroCrossing (c);
         normaliseCuts (len);
         sectionOverride.assign (cuts.size() + 1, kOvAuto); // dividir de nuevo borra los forzados, igual que las divisiones manuales
-        // OJO: deadRanges NO se borra aqui a proposito. Esta guardado por
-        // posicion real en el audio, no por indice de seccion, asi que vuelve a
-        // dividir (p.ej. subir la Sensibilidad) no debe revivir nada que ya
-        // habia quedado aislado/atenuado - eso es justo lo que se pidio.
         cutsDirty = true;
         ++revision;
     }
@@ -769,6 +787,10 @@ public:
     // Modo aislamiento: forzado manual por seccion (Alt+click + botones Automatico/Nivelar/Aislar/Mantener)
     bool isIsolationEnabled() const noexcept { return isoEnableParam->load() > 0.5f; }
     float getIsolationThreshDb() const noexcept { return isoThreshParam->load(); }
+    // Candado 2 (linea azul): solo cuenta si Modo aislamiento TAMBIEN esta
+    // encendido - es el interruptor maestro de los dos candados.
+    bool isNivelGateEnabled() const noexcept { return isIsolationEnabled() && nivelGateEnableParam->load() > 0.5f; }
+    float getNivelGateThreshDb() const noexcept { return nivelThreshParam->load(); }
     std::vector<int8_t> getSectionOverrides() const { return sectionOverride; }
     void setSectionOverride (int k, int8_t state)
     {
@@ -806,11 +828,6 @@ public:
         }
         if (m.count > 0 && k < m.count)
         {
-            // Override manual: libera la marca de "muerta" para la posicion real
-            // (en muestras) de esta seccion, no solo para el indice de hoy.
-            const int64_t s = m.start[k];
-            const int64_t e = (k + 1 < m.count) ? m.start[k + 1] : m.length;
-            clearRangeDead (s, e);
             if (state == kOvKeep)
                 m.gain[k] = 1.0f;
             else if (state == kOvFollowPrev)
@@ -826,6 +843,61 @@ public:
         const juce::SpinLock::ScopedLockType lock (mapLock);
         return sharedMap;
     }
+
+    // Rango [s,e) en muestras de la seccion k, segun los cortes actuales.
+    std::pair<int64_t, int64_t> getSectionRange (int k) const
+    {
+        const int64_t len = captureLen.load();
+        if (k < 0 || len <= 0) return { 0, 0 };
+        std::vector<int64_t> b;
+        b.push_back (0);
+        b.insert (b.end(), cuts.begin(), cuts.end());
+        b.push_back (len);
+        if (k + 1 >= (int) b.size()) return { 0, 0 };
+        return { b[(size_t) k], b[(size_t) k + 1] };
+    }
+
+    // Boton "Eliminar": borra (deja en silencio) el audio de la seccion
+    // seleccionada. No toca los cortes/secciones - solo el contenido. Pensado
+    // para usarse junto con "Regrabar seleccion".
+    bool eraseSection (int k)
+    {
+        if (! license.isActivated() || ! bufferValid.load())
+            return false;
+        const auto range = getSectionRange (k);
+        if (range.second <= range.first)
+            return false;
+        pushUndo();
+        std::fill (capture.begin() + range.first, capture.begin() + range.second, 0.0f);
+        ++revision;
+        return true;
+    }
+
+    // Boton "Regrabar seleccion" (punch-in al estilo Melodyne): arma el
+    // reemplazo de audio SOLO dentro del rango de la seccion k. Hay que darle
+    // Play en el host para que efectivamente se regrabe; se desarma solo en
+    // cuanto el transporte termina de pasar por todo el rango.
+    bool armPunchRecapture (int k)
+    {
+        if (! license.isActivated() || ! bufferValid.load())
+            return false;
+        const auto range = getSectionRange (k);
+        if (range.second <= range.first)
+            return false;
+        punchStart.store (range.first);
+        punchEnd.store (range.second);
+        punchLastIdx.store (-1);
+        punchArmed.store (true);
+        ++revision;
+        return true;
+    }
+    void cancelPunchRecapture()
+    {
+        punchArmed.store (false);
+        punchLastIdx.store (-1);
+        ++revision;
+    }
+    bool isPunchArmed() const noexcept { return punchArmed.load(); }
 
     juce::AudioProcessorEditor* createEditor() override;
     bool hasEditor() const override { return true; }
@@ -900,7 +972,6 @@ public:
         for (int k = 1; k < m.count; ++k)
             cuts.push_back (m.start[k]);
         sectionOverride.assign (cuts.size() + 1, kOvAuto); // los forzados no se guardan en el proyecto, por simplicidad
-        deadRanges.clear(); // lo "muerto" tampoco se guarda en el proyecto, por simplicidad
         undoStack.clear();
         redoStack.clear();
         setGainMap (m, true);
@@ -916,7 +987,6 @@ private:
     {
         std::vector<int64_t> cuts;
         std::vector<int8_t>  overrides;
-        std::vector<std::pair<int64_t, int64_t>> dead;
         GainMap map;
         bool analyzed = false;
         bool dirty = false;
@@ -926,7 +996,6 @@ private:
         Snapshot s;
         s.cuts      = cuts;
         s.overrides = sectionOverride;
-        s.dead      = deadRanges;
         s.map       = getGainMapCopy();
         s.analyzed  = analyzed.load();
         s.dirty     = cutsDirty;
@@ -945,7 +1014,6 @@ private:
         sectionOverride = s.overrides;
         if (sectionOverride.size() != cuts.size() + 1)
             sectionOverride.assign (cuts.size() + 1, kOvAuto);
-        deadRanges = s.dead;
         setGainMap (s.map, s.analyzed);
         cutsDirty = s.dirty;
         ++revision;
@@ -997,15 +1065,6 @@ private:
     std::vector<float> capture;
     std::vector<int64_t> cuts;
     std::vector<int8_t> sectionOverride { kOvAuto }; // 1 por seccion: kOvAuto/kOvFollowPrev/kOvKeep
-    // Rangos (en muestras, posicion real dentro de la captura) que alguna vez
-    // quedaron clasificados como aislados (bajo el umbral, con Modo aislamiento
-    // encendido) y se les aplico la atenuacion/"dejar igual": quedan marcados
-    // aqui de forma permanente - "ya murieron" - y "Nivelar"/"Aplicar" no los
-    // vuelven a nivelar ni a revivir al nivel original nunca mas, ni siquiera
-    // si despues apagas Modo aislamiento, subes el umbral, cambias la
-    // sensibilidad o vuelves a dividir. Solo se borra con "Mantener"/"Igual al
-    // anterior" (override manual, libera esa posicion) o con Deshacer.
-    std::vector<std::pair<int64_t, int64_t>> deadRanges;
     bool cutsDirty = false;
     std::vector<Snapshot> undoStack, redoStack;
     std::atomic<bool>     capturing { false };
@@ -1025,6 +1084,14 @@ private:
     // se sigue grabando de forma secuencial) de una busqueda real del usuario
     // (si el salto es mayor a esto, si se respeta y se salta en la captura).
     static constexpr double  kSeekGuardSeconds = 0.25;
+    // "Regrabar seleccion" (punch-in, al estilo Melodyne): mientras esta
+    // armado, el host sigue reproduciendo normal, pero las muestras que caen
+    // DENTRO de [punchStart, punchEnd) se van sobreescribiendo con lo que
+    // entra por la entrada - el resto de la captura (fuera de ese rango) no se
+    // toca para nada.
+    std::atomic<bool>     punchArmed { false };
+    std::atomic<int64_t>  punchStart { 0 }, punchEnd { 0 };
+    std::atomic<int64_t>  punchLastIdx { -1 };
     std::atomic<int64_t>  playheadIdx { kNoPlayhead };
     std::atomic<double>   currentSR { 48000.0 };
     std::atomic<double>   captureSR { 0.0 };
@@ -1046,6 +1113,8 @@ private:
     std::atomic<float>* isoThreshParam  = nullptr;
     std::atomic<float>* isoAttenParam   = nullptr;
     std::atomic<float>* isoAttenDbParam = nullptr;
+    std::atomic<float>* nivelGateEnableParam = nullptr;
+    std::atomic<float>* nivelThreshParam     = nullptr;
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (NivelPluginProcessor)
 };
 
@@ -1193,7 +1262,9 @@ public:
         }
         juce::String status;
         const double sr = std::max (1.0, proc.getSampleRate());
-        if (proc.isCapturing())
+        if (proc.isPunchArmed())
+            status = T ("● Regrabando selección… dale Play en el DAW");
+        else if (proc.isCapturing())
             status = T ("● Capturando… ") + juce::String ((double) len / sr, 1) + " s";
         else if (len > 0)
         {
@@ -1209,7 +1280,7 @@ public:
         }
         auto tmp = area;
         const auto statusR = tmp.removeFromBottom (18).reduced (6, 0);
-        g.setColour (proc.isCapturing() ? juce::Colour (0xffff5c5c) : juce::Colour (0xff9aa4b1));
+        g.setColour ((proc.isCapturing() || proc.isPunchArmed()) ? juce::Colour (0xffff5c5c) : juce::Colour (0xff9aa4b1));
         g.setFont (12.0f);
         g.drawText (status, statusR, juce::Justification::centredRight, false);
     }
@@ -1470,6 +1541,31 @@ private:
             g.drawText (label, pill.toNearestInt(), juce::Justification::centred, false);
         }
 
+        // Candado 2 (linea azul): solo se dibuja si esta activo. Mismo estilo
+        // que la roja, pero hacia arriba (lo que esta por encima se nivela).
+        if (proc.isNivelGateEnabled())
+        {
+            const float nivelThreshLin = (float) juce::Decibels::decibelsToGain ((double) proc.getNivelGateThreshDb());
+            const float yb = midY - juce::jlimit (0.0f, 1.0f, nivelThreshLin) * scale;
+            if (x1 > x0)
+            {
+                static const float dashB[] = { 3.0f, 2.0f };
+                g.setColour (juce::Colour (0xff4ea8ff));
+                g.drawDashedLine (juce::Line<float> (x0, yb, x1, yb), dashB, 2, 1.0f);
+                const juce::String labelB = T ("Nivelar ") + juce::String (proc.getNivelGateThreshDb(), 1) + " dBFS";
+                const juce::Font labelFontB (11.0f);
+                g.setFont (labelFontB);
+                const int lwB = juce::GlyphArrangement::getStringWidthInt (labelFontB, labelB) + 14;
+                juce::Rectangle<float> pillB (x1 - (float) lwB, yb + 3.0f, (float) lwB, 15.0f);
+                g.setColour (juce::Colour (0xff0d1f2e));
+                g.fillRoundedRectangle (pillB, 7.0f);
+                g.setColour (juce::Colour (0xff4ea8ff));
+                g.drawRoundedRectangle (pillB, 7.0f, 1.0f);
+                g.setColour (juce::Colour (0xffbfe0ff));
+                g.drawText (labelB, pillB.toNearestInt(), juce::Justification::centred, false);
+            }
+        }
+
         const auto ov = proc.getSectionOverrides();
         for (int k = 0; k + 1 < (int) b.size() && k < (int) ov.size(); ++k)
         {
@@ -1688,6 +1784,13 @@ public:
         addAndMakeVisible (isoAttenDbEditor);
         setupLabel (isoThreshLabel, T ("Umbral"));
         setupLabel (isoAttenDbLabel, T ("Atenuación"));
+        // Candado 2 (linea azul): checkbox + umbral propio, en su propia fila,
+        // justo debajo de la de Modo aislamiento.
+        nivelGateEnableBtn.setButtonText (T ("Candado de nivelado"));
+        addAndMakeVisible (nivelGateEnableBtn);
+        setupSlider (nivelThreshSlider, " dBFS");
+        nivelThreshSlider.setNumDecimalPlacesToDisplay (1);
+        setupLabel (nivelThreshLabel, T ("Umbral azul"));
         // El chulito va pegado a la etiqueta "Atenuación" y no lleva texto propio
         // (ya no es un boton "Atenuar" aparte) - ese chulito es lo que activa la
         // casilla editable y el boton "Aplicar".
@@ -1699,7 +1802,9 @@ public:
         addAndMakeVisible (isoApplyBtn);
         forceFollowPrevBtn.setButtonText (T ("Igual al anterior"));
         forceKeepBtn.setButtonText (T ("Mantener"));
-        for (auto* b : { &forceFollowPrevBtn, &forceKeepBtn })
+        eraseSectionBtn.setButtonText (T ("Eliminar"));
+        punchRecaptureBtn.setButtonText (T ("Regrabar selección"));
+        for (auto* b : { &forceFollowPrevBtn, &forceKeepBtn, &eraseSectionBtn, &punchRecaptureBtn })
             addAndMakeVisible (*b);
         addAndMakeVisible (wave);
         targetAtt   = std::make_unique<SliderAtt> (proc.apvts, "target",    targetSlider);
@@ -1709,6 +1814,8 @@ public:
         // Attachments de los botones ocultos ya no se crean para no mostrarlos, pero el parametro queda en true
         isoEnableAtt    = std::make_unique<ButtonAtt> (proc.apvts, "isoenable",  isoEnableBtn);
         isoThreshAtt    = std::make_unique<SliderAtt> (proc.apvts, "isothresh",  isoThreshSlider);
+        nivelGateEnableAtt = std::make_unique<ButtonAtt> (proc.apvts, "nivelgateenable", nivelGateEnableBtn);
+        nivelThreshAtt     = std::make_unique<SliderAtt> (proc.apvts, "nivelthresh",     nivelThreshSlider);
         // Atenuar (chulito) / Dejar igual (boton) son condicionantes: el chulito
         // esta atado de una al parametro, y "Dejar igual" simplemente lo apaga.
         isoAttenAtt = std::make_unique<ButtonAtt> (proc.apvts, "isoatten", isoAttenBtn);
@@ -1722,6 +1829,18 @@ public:
         isoApplyBtn.onClick = [this] { proc.applyIsolationAttenuation(); };
         forceFollowPrevBtn.onClick = [this] { const int s = wave.getSelectedSection(); if (s >= 0) proc.setSectionOverride (s, kOvFollowPrev); };
         forceKeepBtn.onClick       = [this] { const int s = wave.getSelectedSection(); if (s >= 0) proc.setSectionOverride (s, kOvKeep); };
+        eraseSectionBtn.onClick    = [this] { const int s = wave.getSelectedSection(); if (s >= 0) proc.eraseSection (s); };
+        punchRecaptureBtn.onClick  = [this]
+        {
+            if (proc.isPunchArmed())
+            {
+                proc.cancelPunchRecapture();
+                return;
+            }
+            const int s = wave.getSelectedSection();
+            if (s >= 0)
+                proc.armPunchRecapture (s);
+        };
         captureBtn.onClick = [this]
         {
             proc.startCapture();
@@ -1769,8 +1888,8 @@ public:
         addChildComponent (confirm);
         addChildComponent (licenseBox);
         setResizable (true, true);
-        setResizeLimits (560, 360, 2400, 1200);
-        setSize (800, 458);
+        setResizeLimits (560, 388, 2400, 1200);
+        setSize (800, 486); // +28px: nueva fila del candado de nivelado (linea azul)
         updateLanguage();
         startTimerHz (10);
 
@@ -1850,6 +1969,7 @@ public:
             fitBtn.setBounds (row4.removeFromLeft (150));
         }
         auto row5 = r.removeFromTop (24); r.removeFromTop (4);
+        auto row5b = r.removeFromTop (24); r.removeFromTop (4);
         auto row6 = r.removeFromTop (24); r.removeFromTop (6);
         {
             const int gap = 10;
@@ -1875,14 +1995,28 @@ public:
             isoApplyBtn.setBounds (row5.removeFromLeft (80));
         }
         {
-            // Solo quedan 2 botones de forzar seccion: se ven chicos y centrados
-            // (antes ocupaban todo el ancho y quedaban grandes/grotescos).
-            const int w = 110, gap = 10;
-            const int totalW = w * 2 + gap;
+            // Candado 2 (linea azul): checkbox + umbral, justo debajo de la
+            // fila de Modo aislamiento. Mismo tamano que la de arriba.
+            const int gap = 10;
+            auto cell = row5b.removeFromLeft (170);
+            nivelGateEnableBtn.setBounds (cell);
+            row5b.removeFromLeft (gap);
+            auto threshArea = row5b.removeFromLeft (190);
+            placeLabelled (threshArea, nivelThreshLabel, nivelThreshSlider, 70);
+        }
+        {
+            // Botones de accion sobre la seccion seleccionada (Alt+click):
+            // forzar nivel, borrar y regrabar - chicos y centrados.
+            const int w = 110, w2 = 140, gap = 10;
+            const int totalW = w * 2 + w2 * 2 + gap * 3;
             auto centred = row6.withSizeKeepingCentre (totalW, row6.getHeight());
             forceFollowPrevBtn.setBounds (centred.removeFromLeft (w));
             centred.removeFromLeft (gap);
-            forceKeepBtn.setBounds (centred);
+            forceKeepBtn.setBounds (centred.removeFromLeft (w));
+            centred.removeFromLeft (gap);
+            eraseSectionBtn.setBounds (centred.removeFromLeft (w2));
+            centred.removeFromLeft (gap);
+            punchRecaptureBtn.setBounds (centred.removeFromLeft (w2));
         }
         wave.setBounds (r);
         confirm.setBounds (getLocalBounds());
@@ -1917,6 +2051,10 @@ private:
             isoApplyBtn.setButtonText ("Apply");
             forceFollowPrevBtn.setButtonText ("Same as previous");
             forceKeepBtn.setButtonText ("Keep");
+            eraseSectionBtn.setButtonText ("Erase");
+            punchRecaptureBtn.setButtonText (proc.isPunchArmed() ? "Cancel re-record" : "Re-record selection");
+            nivelGateEnableBtn.setButtonText ("Level-lock (blue line)");
+            nivelThreshLabel.setText ("Blue threshold", juce::dontSendNotification);
         }
         else
         {
@@ -1941,6 +2079,10 @@ private:
             isoApplyBtn.setButtonText (T ("Aplicar"));
             forceFollowPrevBtn.setButtonText (T ("Igual al anterior"));
             forceKeepBtn.setButtonText (T ("Mantener"));
+            eraseSectionBtn.setButtonText (T ("Eliminar"));
+            punchRecaptureBtn.setButtonText (proc.isPunchArmed() ? T ("Cancelar regrabación") : T ("Regrabar selección"));
+            nivelGateEnableBtn.setButtonText (T ("Candado de nivelado"));
+            nivelThreshLabel.setText (T ("Umbral azul"), juce::dontSendNotification);
         }
     }
     static void layoutRow (juce::Rectangle<int> row,
@@ -2003,6 +2145,14 @@ private:
         };
         const bool attenMode = proc.apvts.getRawParameterValue ("isoatten")->load() > 0.5f;
         highlight (isoKeepBtn, ! attenMode);
+        // Candado 2 (linea azul): su checkbox y su umbral solo se pueden tocar
+        // con Modo aislamiento prendido - si lo apagas, se deshabilitan (y el
+        // parametro de abajo queda sin efecto de todas formas, ver analyze()).
+        {
+            const bool isoOnNow = proc.isIsolationEnabled();
+            nivelGateEnableBtn.setEnabled (isoOnNow && activated);
+            nivelThreshSlider.setEnabled (isoOnNow && activated);
+        }
         // Refresca la casilla de Atenuacion desde el parametro (automatizacion,
         // carga de proyecto), pero nunca mientras el usuario la esta escribiendo.
         if (! isoAttenDbEditor.isBeingEdited())
@@ -2021,6 +2171,20 @@ private:
         const int8_t cur = (sel >= 0 && sel < (int) ov.size()) ? ov[(size_t) sel] : (int8_t) kOvAuto;
         highlight (forceFollowPrevBtn, sel >= 0 && cur == kOvFollowPrev);
         highlight (forceKeepBtn,       sel >= 0 && cur == kOvKeep);
+        // "Eliminar" solo necesita una seccion elegida (no depende de haber
+        // nivelado/aislado nada). "Regrabar seleccion" ademas se puede CANCELAR
+        // en cualquier momento, asi que queda habilitado mientras esta armada
+        // aunque en ese instante ya no haya una seccion seleccionada.
+        eraseSectionBtn.setEnabled (canForce);
+        punchRecaptureBtn.setEnabled ((canForce || proc.isPunchArmed()) && ! proc.isCapturing() && ! proc.isArmed());
+        highlight (punchRecaptureBtn, proc.isPunchArmed());
+        {
+            const juce::String txt = proc.isPunchArmed()
+                ? (isEnglish ? T ("Cancel re-record") : T ("Cancelar regrabación"))
+                : (isEnglish ? T ("Re-record selection") : T ("Regrabar selección"));
+            if (punchRecaptureBtn.getButtonText() != txt)
+                punchRecaptureBtn.setButtonText (txt);
+        }
         if (! isoOn && sel >= 0)
             wave.clearSelectedSection();
     }
@@ -2040,6 +2204,11 @@ private:
     juce::ToggleButton isoAttenBtn; // chulito "Atenuar" (condicionado con "Dejar igual")
     juce::TextButton isoKeepBtn, isoApplyBtn;
     juce::TextButton forceFollowPrevBtn, forceKeepBtn;
+    juce::TextButton eraseSectionBtn, punchRecaptureBtn;
+    // Candado 2 (linea azul): checkbox + umbral, solo activo con Modo aislamiento
+    juce::ToggleButton nivelGateEnableBtn;
+    juce::Slider nivelThreshSlider;
+    juce::Label  nivelThreshLabel;
     WaveformView wave;
     ConfirmOverlay confirm;
     nivel::LicenseDialogComponent licenseBox;
@@ -2047,6 +2216,8 @@ private:
     std::unique_ptr<SliderAtt> targetAtt, fadeAtt, threshAtt, minSilAtt;
     std::unique_ptr<ButtonAtt> isoEnableAtt, isoAttenAtt;
     std::unique_ptr<SliderAtt> isoThreshAtt;
+    std::unique_ptr<ButtonAtt> nivelGateEnableAtt;
+    std::unique_ptr<SliderAtt> nivelThreshAtt;
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (NivelPluginEditor)
 };
 

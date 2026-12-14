@@ -675,6 +675,43 @@ public:
         if (len < win * 4)
             return;
         pushUndo();
+
+        // Antes de recalcular los cortes: se guardan los limites donde HOY una
+        // seccion queda aislada (su pico cae bajo el umbral rojo) justo al lado
+        // de una que no. Esos limites se preservan pase lo que pase con la
+        // nueva Sensibilidad, para que redividir nunca pueda fusionar algo ya
+        // aislado con un vecino mas fuerte dentro de una misma seccion nueva.
+        // Eso era lo que hacia "reaparecer" lo ya atenuado: al fusionarse en
+        // una sola seccion, el pico de esa seccion pasaba a ser el del vecino
+        // fuerte, y ni el candado rojo ni el azul volvian a detectarla como
+        // aislada, sin importar que el mapa de ganancias se heredara bien.
+        std::vector<int64_t> protectedCuts;
+        if (isoEnableParam->load() > 0.5f)
+        {
+            const GainMap oldMap = getGainMapCopy();
+            if (oldMap.count > 1)
+            {
+                const double isoThreshLin = juce::Decibels::decibelsToGain ((double) isoThreshParam->load());
+                auto isIsolated = [&] (int j)
+                {
+                    const int64_t s = oldMap.start[j];
+                    const int64_t e = (j + 1 < oldMap.count) ? oldMap.start[j + 1] : oldMap.length;
+                    float peak = 0.0f;
+                    for (int64_t t = s; t < e; ++t)
+                        peak = std::max (peak, std::abs (capture[(size_t) t]));
+                    return peak <= (float) isoThreshLin;
+                };
+                bool prevIso = isIsolated (0);
+                for (int j = 1; j < oldMap.count; ++j)
+                {
+                    const bool thisIso = isIsolated (j);
+                    if (thisIso != prevIso)
+                        protectedCuts.push_back (oldMap.start[j]);
+                    prevIso = thisIso;
+                }
+            }
+        }
+
         const float thr = (float) juce::Decibels::decibelsToGain ((double) threshParam->load());
         const int minRun = std::max (1, (int) std::llround ((double) minSilParam->load() * 0.001 * sr / (double) hop));
         std::vector<float> env;
@@ -707,6 +744,9 @@ public:
                 runStart = -1;
             }
         }
+        found.insert (found.end(), protectedCuts.begin(), protectedCuts.end());
+        std::sort (found.begin(), found.end());
+        found.erase (std::unique (found.begin(), found.end()), found.end());
         cuts = std::move (found);
         for (auto& c : cuts)
             c = snapToZeroCrossing (c);
@@ -900,6 +940,49 @@ public:
         std::fill (capture.begin() + range.first, capture.begin() + range.second, 0.0f);
         ++revision;
         return true;
+    }
+
+    // Boton "Eliminar atenuadas": recorre TODAS las secciones actuales y borra
+    // (deja en silencio para siempre) el audio de cada una que hoy quede
+    // clasificada como aislada (su pico cae bajo el umbral rojo), sin
+    // necesidad de seleccionarlas una por una. A diferencia de la atenuacion
+    // por ganancia (que se recalcula en cada "Nivelar"/"Aplicar" y por eso se
+    // puede deshacer si al redividir una seccion aislada queda pegada a una
+    // mas fuerte), esto borra las muestras de verdad: cero por cualquier
+    // ganancia sigue siendo cero, asi que lo que se elimina aqui queda en
+    // silencio para siempre, sin importar cuantas veces se cambie Sensibilidad
+    // o se redivida despues. Devuelve cuantas secciones elimino.
+    int eraseAllIsolatedSections()
+    {
+        if (! license.isActivated() || ! bufferValid.load())
+            return 0;
+        if (! (isoEnableParam->load() > 0.5f))
+            return 0;
+        const int64_t len = captureLen.load();
+        if (len <= 0)
+            return 0;
+        std::vector<int64_t> b;
+        b.push_back (0);
+        b.insert (b.end(), cuts.begin(), cuts.end());
+        b.push_back (len);
+        const double isoThreshLin = juce::Decibels::decibelsToGain ((double) isoThreshParam->load());
+        std::vector<std::pair<int64_t, int64_t>> toErase;
+        for (size_t k = 0; k + 1 < b.size(); ++k)
+        {
+            const int64_t s = b[k], e = b[k + 1];
+            float peak = 0.0f;
+            for (int64_t j = s; j < e; ++j)
+                peak = std::max (peak, std::abs (capture[(size_t) j]));
+            if (peak <= (float) isoThreshLin)
+                toErase.push_back ({ s, e });
+        }
+        if (toErase.empty())
+            return 0;
+        pushUndo(); // un solo paso de Deshacer para todo el lote
+        for (const auto& range : toErase)
+            std::fill (capture.begin() + range.first, capture.begin() + range.second, 0.0f);
+        ++revision;
+        return (int) toErase.size();
     }
 
     // Boton "Regrabar seleccion" (punch-in al estilo Melodyne): arma el
@@ -1833,7 +1916,8 @@ public:
         forceKeepBtn.setButtonText (T ("Mantener"));
         eraseSectionBtn.setButtonText (T ("Eliminar"));
         punchRecaptureBtn.setButtonText (T ("Regrabar selección"));
-        for (auto* b : { &forceFollowPrevBtn, &forceKeepBtn, &eraseSectionBtn, &punchRecaptureBtn })
+        eraseIsolatedBtn.setButtonText (T ("Eliminar atenuadas"));
+        for (auto* b : { &forceFollowPrevBtn, &forceKeepBtn, &eraseSectionBtn, &punchRecaptureBtn, &eraseIsolatedBtn })
             addAndMakeVisible (*b);
         addAndMakeVisible (wave);
         targetAtt   = std::make_unique<SliderAtt> (proc.apvts, "target",    targetSlider);
@@ -1859,6 +1943,7 @@ public:
         forceFollowPrevBtn.onClick = [this] { const int s = wave.getSelectedSection(); if (s >= 0) proc.setSectionOverride (s, kOvFollowPrev); };
         forceKeepBtn.onClick       = [this] { const int s = wave.getSelectedSection(); if (s >= 0) proc.setSectionOverride (s, kOvKeep); };
         eraseSectionBtn.onClick    = [this] { const int s = wave.getSelectedSection(); if (s >= 0) proc.eraseSection (s); };
+        eraseIsolatedBtn.onClick   = [this] { proc.eraseAllIsolatedSections(); };
         punchRecaptureBtn.onClick  = [this]
         {
             if (proc.isPunchArmed())
@@ -2032,6 +2117,10 @@ public:
             row5b.removeFromLeft (gap);
             auto threshArea = row5b.removeFromLeft (190);
             placeLabelled (threshArea, nivelThreshLabel, nivelThreshSlider, 70);
+            row5b.removeFromLeft (gap);
+            // Borra de una sola vez TODO lo que hoy caiga bajo el umbral rojo,
+            // sin tener que seleccionar seccion por seccion.
+            eraseIsolatedBtn.setBounds (row5b.removeFromLeft (170));
         }
         {
             // Botones de accion sobre la seccion seleccionada (Alt+click):
@@ -2082,6 +2171,7 @@ private:
             forceKeepBtn.setButtonText ("Keep");
             eraseSectionBtn.setButtonText ("Erase");
             punchRecaptureBtn.setButtonText (proc.isPunchArmed() ? "Cancel re-record" : "Re-record selection");
+            eraseIsolatedBtn.setButtonText ("Erase attenuated");
             nivelGateEnableBtn.setButtonText ("Level-lock (blue line)");
             nivelThreshLabel.setText ("Blue threshold", juce::dontSendNotification);
         }
@@ -2110,6 +2200,7 @@ private:
             forceKeepBtn.setButtonText (T ("Mantener"));
             eraseSectionBtn.setButtonText (T ("Eliminar"));
             punchRecaptureBtn.setButtonText (proc.isPunchArmed() ? T ("Cancelar regrabación") : T ("Regrabar selección"));
+            eraseIsolatedBtn.setButtonText (T ("Eliminar atenuadas"));
             nivelGateEnableBtn.setButtonText (T ("Candado de nivelado"));
             nivelThreshLabel.setText (T ("Umbral azul"), juce::dontSendNotification);
         }
@@ -2206,6 +2297,9 @@ private:
         // aunque en ese instante ya no haya una seccion seleccionada.
         eraseSectionBtn.setEnabled (canForce);
         punchRecaptureBtn.setEnabled ((canForce || proc.isPunchArmed()) && ! proc.isCapturing() && ! proc.isArmed());
+        // "Eliminar atenuadas" no depende de tener una seccion seleccionada -
+        // actua sobre todas las secciones aisladas de una vez.
+        eraseIsolatedBtn.setEnabled (isoOn && hasData && activated);
         highlight (punchRecaptureBtn, proc.isPunchArmed());
         {
             const juce::String txt = proc.isPunchArmed()
@@ -2234,6 +2328,7 @@ private:
     juce::TextButton isoKeepBtn, isoApplyBtn;
     juce::TextButton forceFollowPrevBtn, forceKeepBtn;
     juce::TextButton eraseSectionBtn, punchRecaptureBtn;
+    juce::TextButton eraseIsolatedBtn; // "Eliminar atenuadas": borra TODAS las secciones atenuadas de una vez, sin seleccionarlas
     // Candado 2 (linea azul): checkbox + umbral, solo activo con Modo aislamiento
     juce::ToggleButton nivelGateEnableBtn;
     juce::Slider nivelThreshSlider;

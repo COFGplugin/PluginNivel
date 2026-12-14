@@ -835,23 +835,31 @@ public:
         GainMap m = getGainMapCopy();
         if (m.count != (int) sectionOverride.size() && len > 0)
         {
-            // No hay un mapa valido (o no coincide con las secciones actuales):
-            // se arma uno nuevo desde cero, a ganancia 1.0 (sin tocar) para
-            // todo lo que no sea esta seccion forzada.
+            // El mapa guardado no coincide con las secciones de hoy (por
+            // ejemplo, se agrego/movio un corte a mano despues del ultimo
+            // "Nivelar"/"Aplicar"). ANTES esto reconstruia el mapa entero a
+            // ganancia 1.0 para TODAS las demas secciones - lo cual
+            // "recuperaba" (desatenuaba) todo lo que ya estaba bien, con solo
+            // forzar UNA seccion con "Mantener"/"Igual al anterior". Ahora se
+            // hereda la ganancia de cada seccion por POSICION (igual que en
+            // "Nivelar"/"Aplicar"), asi que lo demas se queda tal como estaba.
+            const GainMap prevMap = m;
             std::vector<int64_t> b;
             b.push_back (0);
             b.insert (b.end(), cuts.begin(), cuts.end());
             b.push_back (len);
-            m = GainMap{};
-            m.length = len;
-            m.count  = (int) b.size() - 1;
-            m.minLen = len;
-            for (int i = 0; i < m.count; ++i)
+            GainMap nm{};
+            nm.length = len;
+            nm.count  = (int) b.size() - 1;
+            nm.minLen = len;
+            for (int i = 0; i < nm.count; ++i)
             {
-                m.start[i] = b[(size_t) i];
-                m.minLen   = std::min (m.minLen, b[(size_t) i + 1] - b[(size_t) i]);
-                m.gain[i]  = 1.0f;
+                const int64_t s = b[(size_t) i], e = b[(size_t) i + 1];
+                nm.start[i] = s;
+                nm.minLen   = std::min (nm.minLen, e - s);
+                nm.gain[i]  = inheritedGainFor (prevMap, s, e, 1.0f);
             }
+            m = nm;
         }
         if (m.count > 0 && k < m.count)
         {
@@ -983,17 +991,37 @@ public:
     void getStateInformation (juce::MemoryBlock& dest) override
     {
         auto state = apvts.copyState();
-        if (analyzed.load())
+        // Cortes y ganancias: se guardan si hay un mapa valido, sin importar si
+        // ya se le dio "Nivelar" formalmente (asi "Eliminar"/"Mantener" sobre
+        // una captura recien hecha tambien sobreviven a un recargue).
+        const auto m = getGainMapCopy();
+        if (m.count > 0 && m.length > 0)
         {
-            const auto m = getGainMapCopy();
             juce::String s;
             for (int k = 0; k < m.count; ++k)
                 s << juce::String ((juce::int64) m.start[k]) << ":"
                   << juce::String ((double) m.gain[k], 9) << ";";
-            state.setProperty ("gmap",   s, nullptr);
-            state.setProperty ("glen",   (juce::int64) m.length, nullptr);
-            state.setProperty ("cstart", (juce::int64) captureStartHost.load(), nullptr);
-            state.setProperty ("csr",    captureSR.load(), nullptr);
+            state.setProperty ("gmap",     s, nullptr);
+            state.setProperty ("glen",     (juce::int64) m.length, nullptr);
+            state.setProperty ("cstart",   (juce::int64) captureStartHost.load(), nullptr);
+            state.setProperty ("csr",      captureSR.load(), nullptr);
+            state.setProperty ("analyzed", analyzed.load(), nullptr);
+        }
+        // Audio crudo capturado: se guarda comprimido junto con el proyecto.
+        // Sin esto, cerrar y reabrir la sesion del DAW (o simplemente recargar
+        // el plugin al instalar una compilacion nueva) borraba por completo el
+        // audio ya capturado, aunque los cortes/ganancias sobrevivieran - una
+        // captura larga se perdia para siempre y tocaba rehacerla desde cero.
+        const int64_t len = captureLen.load();
+        if (bufferValid.load() && len > 0 && len <= (int64_t) capture.size())
+        {
+            juce::MemoryOutputStream mo;
+            {
+                juce::GZIPCompressorOutputStream gz (mo, 6);
+                gz.write (capture.data(), (size_t) len * sizeof (float));
+            }
+            state.setProperty ("rawAudioLen", (juce::int64) len, nullptr);
+            state.setProperty ("rawAudio", juce::var (mo.getData(), mo.getDataSize()), nullptr);
         }
         if (auto xml = state.createXml())
             copyXmlToBinary (*xml, dest);
@@ -1006,6 +1034,10 @@ public:
             return;
         const auto vt = juce::ValueTree::fromXml (*xml);
         apvts.replaceState (vt);
+        capturing.store (false);
+        captureArmed.store (false);
+        punchArmed.store (false);
+        bufferValid.store (false);
         const juce::String s = vt.getProperty ("gmap").toString();
         if (s.isEmpty())
             return;
@@ -1029,21 +1061,44 @@ public:
             const int64_t e = (k + 1 < m.count) ? m.start[k + 1] : m.length;
             m.minLen = std::min (m.minLen, e - m.start[k]);
         }
-        capturing.store (false);
-        captureArmed.store (false);
         captureLen.store (m.length);
         captureStartHost.store ((int64_t) (juce::int64) vt.getProperty ("cstart", 0));
         hasStart.store (true);
         captureSR.store ((double) vt.getProperty ("csr", 0.0));
-        bufferValid.store (false);
         cuts.clear();
         for (int k = 1; k < m.count; ++k)
             cuts.push_back (m.start[k]);
-        sectionOverride.assign (cuts.size() + 1, kOvAuto); // los forzados no se guardan en el proyecto, por simplicidad
+        sectionOverride.assign (cuts.size() + 1, kOvAuto); // los forzados puntuales no se guardan, por simplicidad
         undoStack.clear();
         redoStack.clear();
-        setGainMap (m, true);
+        setGainMap (m, (bool) vt.getProperty ("analyzed", true));
         cutsDirty = false;
+
+        // Audio crudo: si quedo guardado en el proyecto, se restaura aqui y la
+        // captura vuelve a quedar lista para usarse de inmediato - sin esto,
+        // tocaba recapturar todo desde cero cada vez que se reabria el
+        // proyecto o se recargaba el plugin, aunque los cortes/ganancias
+        // sobrevivieran.
+        if (vt.hasProperty ("rawAudio"))
+        {
+            const auto blobVar = vt.getProperty ("rawAudio");
+            if (const auto* mb = blobVar.getBinaryData())
+            {
+                const int64_t rawLen = (int64_t) (juce::int64) vt.getProperty ("rawAudioLen", 0);
+                if (rawLen > 0 && rawLen <= (int64_t) capture.size())
+                {
+                    juce::MemoryInputStream mi (*mb, false);
+                    juce::GZIPDecompressorInputStream gz (mi);
+                    const size_t bytesExpected = (size_t) rawLen * sizeof (float);
+                    const size_t bytesRead = (size_t) gz.read (capture.data(), (int) bytesExpected);
+                    if (bytesRead == bytesExpected)
+                    {
+                        captureLen.store (rawLen);
+                        bufferValid.store (true);
+                    }
+                }
+            }
+        }
         ++revision;
     }
 

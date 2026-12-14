@@ -18,7 +18,13 @@ namespace
 {
     constexpr double  kMaxCaptureSeconds = 600.0; // tope de grabacion: 10 minutos, a cualquier sample rate
     constexpr int64_t kDefaultMaxCaptureSamples = 48000LL * (int64_t) kMaxCaptureSeconds;
-    constexpr int     kMaxSections       = 1024;
+    // Tope de secciones por captura. Con archivos largos y sensibilidad fina
+    // (percusion densa, p.ej. congas de varios minutos) 1024 se quedaba corto
+    // y se llegaba al limite en silencio: "Dividir Automaticamente" lo
+    // truncaba sin avisar, y despues ya no dejaba agregar mas lineas a mano
+    // (eso fue justamente lo que paso con el Umbral silencio: al bajarlo se
+    // generaron mas de 1024 cortes candidatos y se trunco ahi, sin aviso).
+    constexpr int     kMaxSections       = 8192;
     constexpr int     kMaxUndoSteps      = 100;
     constexpr float   kSilenceFloor      = 1.0e-4f;
     constexpr int64_t kNoPlayhead        = std::numeric_limits<int64_t>::min();
@@ -277,6 +283,8 @@ public:
                     }
                 }
                 punchLastIdx.store (idx + n);
+                if (wroteAny)
+                    captureRev.fetch_add (1, std::memory_order_relaxed);
                 if (idx + n >= pe)
                 {
                     // Se termino de regrabar todo el rango seleccionado.
@@ -340,6 +348,7 @@ public:
                     if (j >= 0 && j < capMax)
                         cap[j] = data[i];
                 }
+                captureRev.fetch_add (1, std::memory_order_relaxed);
                 const int64_t end = std::min<int64_t> (idx + n, capMax);
                 if (end > captureLen.load())
                     captureLen.store (end);
@@ -371,6 +380,7 @@ public:
                     if (j >= 0 && j < capMax)
                         cap[j] = data[i];
                 }
+                captureRev.fetch_add (1, std::memory_order_relaxed);
                 const int64_t end = std::min<int64_t> (idx + n, capMax);
                 if (end > captureLen.load())
                     captureLen.store (end);
@@ -442,6 +452,7 @@ public:
         redoStack.clear();
         setGainMap (GainMap(), false);
         std::fill (capture.begin(), capture.end(), 0.0f);
+        captureRev.fetch_add (1, std::memory_order_relaxed);
         captureSR.store (currentSR.load());
         bufferValid.store (true);
         ++revision;
@@ -471,6 +482,7 @@ public:
         redoStack.clear();
         setGainMap (GainMap(), false);
         std::fill (capture.begin(), capture.end(), 0.0f);
+        captureRev.fetch_add (1, std::memory_order_relaxed);
         bufferValid.store (false);
         captureSR.store (0.0);
         ++revision;
@@ -783,20 +795,20 @@ public:
     {
         if (undoStack.empty())
             return;
-        redoStack.push_back (makeSnapshot());
-        const Snapshot s = undoStack.back();
+        const Snapshot target = undoStack.back();
         undoStack.pop_back();
-        restoreSnapshot (s);
+        redoStack.push_back (snapshotWithComplementaryPatch (target));
+        restoreSnapshot (target);
     }
 
     void redo()
     {
         if (redoStack.empty())
             return;
-        undoStack.push_back (makeSnapshot());
-        const Snapshot s = redoStack.back();
+        const Snapshot target = redoStack.back();
         redoStack.pop_back();
-        restoreSnapshot (s);
+        undoStack.push_back (snapshotWithComplementaryPatch (target));
+        restoreSnapshot (target);
     }
 
     const std::vector<float>& getCapture() const noexcept { return capture; }
@@ -915,8 +927,18 @@ public:
         const auto range = getSectionRange (k);
         if (range.second <= range.first)
             return false;
-        pushUndo();
+        // La snapshot lleva el audio ORIGINAL de esta seccion (antes de
+        // borrarlo), para que Deshacer tambien lo recupere - no solo las
+        // ganancias de las demas secciones.
+        {
+            Snapshot snap = makeSnapshot();
+            snap.erasedAudioValid = true;
+            snap.erasedAudioStart = range.first;
+            snap.erasedAudioData.assign (capture.begin() + range.first, capture.begin() + range.second);
+            pushUndo (std::move (snap));
+        }
         std::fill (capture.begin() + range.first, capture.begin() + range.second, 0.0f);
+        captureRev.fetch_add (1, std::memory_order_relaxed);
         GainMap m = getGainMapCopy();
         if (m.count == (int) cuts.size() + 1 && k >= 0 && k < m.count)
         {
@@ -925,9 +947,12 @@ public:
         else
         {
             // El mapa actual no coincide con los cortes de hoy (todavia no se
-            // le ha dado "Nivelar" con estos cortes) - se arma uno minimo:
-            // todo en 1.0 menos esta seccion en 0.0, para que quede silenciada
-            // de inmediato de todas formas.
+            // le ha dado "Nivelar" con estos cortes) - se arma uno nuevo, pero
+            // cada seccion HEREDA su ganancia anterior por solapamiento de
+            // posicion (inheritedGainFor), no un reseteo en bloque a 1.0: asi
+            // "Eliminar" en una seccion no revive (vuelve a 1.0) otras
+            // secciones que ya estaban atenuadas o eliminadas.
+            const GainMap prevMap = m;
             std::vector<int64_t> b;
             b.push_back (0);
             b.insert (b.end(), cuts.begin(), cuts.end());
@@ -938,10 +963,11 @@ public:
             m.minLen = m.length;
             for (int i = 0; i < m.count; ++i)
             {
-                m.start[i] = b[(size_t) i];
-                m.gain[i]  = (i == k) ? 0.0f : 1.0f;
+                const int64_t s = b[(size_t) i];
                 const int64_t e = (i + 1 < m.count) ? b[(size_t) i + 1] : m.length;
-                m.minLen = std::min (m.minLen, e - b[(size_t) i]);
+                m.start[i] = s;
+                m.gain[i]  = (i == k) ? 0.0f : inheritedGainFor (prevMap, s, e, 1.0f);
+                m.minLen   = std::min (m.minLen, e - s);
             }
         }
         setGainMap (m, analyzed.load());
@@ -1012,16 +1038,33 @@ public:
         // el plugin al instalar una compilacion nueva) borraba por completo el
         // audio ya capturado, aunque los cortes/ganancias sobrevivieran - una
         // captura larga se perdia para siempre y tocaba rehacerla desde cero.
+        //
+        // getStateInformation() lo puede llamar el host con mucha frecuencia -
+        // no solo al guardar el proyecto, sino tambien (segun el DAW) cada vez
+        // que se mueve un parametro, para su propio historial interno. Volver a
+        // comprimir varios minutos de audio cada vez que eso pasa congelaba el
+        // plugin (y a veces el host lo marcaba como "no responde"). Por eso el
+        // bloque comprimido se cachea y solo se recalcula cuando el audio crudo
+        // realmente cambio (captureRev), no en cada llamada.
         const int64_t len = captureLen.load();
         if (bufferValid.load() && len > 0 && len <= (int64_t) capture.size())
         {
-            juce::MemoryOutputStream mo;
+            const uint32_t rev = captureRev.load (std::memory_order_acquire);
+            if (cachedCompressedForLen != len || cachedCompressedForRev != rev)
             {
-                juce::GZIPCompressorOutputStream gz (mo, 6);
-                gz.write (capture.data(), (size_t) len * sizeof (float));
+                juce::MemoryOutputStream mo;
+                {
+                    juce::GZIPCompressorOutputStream gz (mo, 6);
+                    gz.write (capture.data(), (size_t) len * sizeof (float));
+                }
+                cachedCompressedAudio.setSize (0);
+                cachedCompressedAudio.append (mo.getData(), mo.getDataSize());
+                cachedCompressedForLen = len;
+                cachedCompressedForRev = rev;
             }
             state.setProperty ("rawAudioLen", (juce::int64) len, nullptr);
-            state.setProperty ("rawAudio", juce::var (mo.getData(), mo.getDataSize()), nullptr);
+            state.setProperty ("rawAudio", juce::var (cachedCompressedAudio.getData(),
+                                                        cachedCompressedAudio.getSize()), nullptr);
         }
         if (auto xml = state.createXml())
             copyXmlToBinary (*xml, dest);
@@ -1095,6 +1138,15 @@ public:
                     {
                         captureLen.store (rawLen);
                         bufferValid.store (true);
+                        // El bloque comprimido que acabamos de leer es valido
+                        // para esta misma captura: lo dejamos como cache para
+                        // no tener que comprimir de nuevo en el primer
+                        // getStateInformation() que llegue despues de cargar.
+                        captureRev.fetch_add (1, std::memory_order_acq_rel);
+                        cachedCompressedAudio.setSize (0);
+                        cachedCompressedAudio.append (mb->getData(), mb->getSize());
+                        cachedCompressedForLen = rawLen;
+                        cachedCompressedForRev = captureRev.load (std::memory_order_acquire);
                     }
                 }
             }
@@ -1113,6 +1165,13 @@ private:
         GainMap map;
         bool analyzed = false;
         bool dirty = false;
+        // Si esta snapshot representa el contenido de audio de una zona
+        // puntual (p.ej. justo antes de que "Eliminar" la borrara), queda
+        // aqui para que Deshacer/Rehacer tambien puedan recuperar el audio,
+        // no solo cortes/ganancias.
+        bool erasedAudioValid = false;
+        int64_t erasedAudioStart = 0;
+        std::vector<float> erasedAudioData;
     };
     Snapshot makeSnapshot() const
     {
@@ -1124,13 +1183,35 @@ private:
         s.dirty     = cutsDirty;
         return s;
     }
-    void pushUndo()
+    void pushUndo() { pushUndo (makeSnapshot()); }
+    void pushUndo (Snapshot snap)
     {
-        undoStack.push_back (makeSnapshot());
+        undoStack.push_back (std::move (snap));
         if ((int) undoStack.size() > kMaxUndoSteps)
             undoStack.erase (undoStack.begin());
         redoStack.clear();
     }
+    // Si la snapshot que se va a aplicar (target) trae un parche de audio,
+    // el estado actual tambien necesita guardar su propio contenido de esa
+    // misma zona antes de pisarlo, para que la pila contraria (Rehacer tras
+    // un Deshacer, o viceversa) pueda devolverlo correctamente.
+    Snapshot snapshotWithComplementaryPatch (const Snapshot& target) const
+    {
+        Snapshot cur = makeSnapshot();
+        if (target.erasedAudioValid)
+        {
+            const int64_t s = target.erasedAudioStart;
+            const int64_t n = (int64_t) target.erasedAudioData.size();
+            if (s >= 0 && n > 0 && s + n <= (int64_t) capture.size())
+            {
+                cur.erasedAudioValid = true;
+                cur.erasedAudioStart = s;
+                cur.erasedAudioData.assign (capture.begin() + s, capture.begin() + s + n);
+            }
+        }
+        return cur;
+    }
+
     void restoreSnapshot (const Snapshot& s)
     {
         cuts = s.cuts;
@@ -1139,6 +1220,16 @@ private:
             sectionOverride.assign (cuts.size() + 1, kOvAuto);
         setGainMap (s.map, s.analyzed);
         cutsDirty = s.dirty;
+        if (s.erasedAudioValid)
+        {
+            const int64_t start = s.erasedAudioStart;
+            const int64_t n = (int64_t) s.erasedAudioData.size();
+            if (start >= 0 && n > 0 && start + n <= (int64_t) capture.size())
+            {
+                std::copy (s.erasedAudioData.begin(), s.erasedAudioData.end(), capture.begin() + start);
+                captureRev.fetch_add (1, std::memory_order_relaxed);
+            }
+        }
         ++revision;
     }
     void setGainMap (const GainMap& m, bool isAnalyzed)
@@ -1221,6 +1312,15 @@ private:
     std::atomic<int64_t>  maxCaptureSamples { kDefaultMaxCaptureSamples };
     std::atomic<uint32_t> revision { 0 };
     std::atomic<uint32_t> mapVersion { 0 };
+
+    // Cuenta cada vez que el contenido crudo de 'capture' cambia de verdad
+    // (captura nueva, Limpiar, Eliminar, Regrabar seleccion, o al restaurar
+    // desde el proyecto). getStateInformation() la usa para saber si puede
+    // reusar el bloque comprimido en cache en vez de comprimir de nuevo.
+    std::atomic<uint32_t> captureRev { 0 };
+    juce::MemoryBlock      cachedCompressedAudio;
+    int64_t                cachedCompressedForLen { -1 };
+    uint32_t               cachedCompressedForRev { 0xFFFFFFFFu };
     mutable juce::SpinLock mapLock;
     GainMap sharedMap;
     GainMap cachedMap;
@@ -1390,7 +1490,10 @@ public:
         else if (len > 0)
         {
             status = juce::String ((double) len / sr, 1) + " s  |  " + juce::String (proc.getCuts().size() + 1)
-                   + T (" secciones  |  ");
+                   + T (" secciones");
+            if ((int) proc.getCuts().size() >= kMaxSections - 1)
+                status += T (" (máximo - no se pueden agregar más cortes)");
+            status += T ("  |  ");
             status += proc.areCutsDirty() ? T ("cortes sin analizar")
                                           : (proc.isAnalyzed() ? T ("analizado") : T ("sin analizar"));
             if (cursorIdx >= 0)

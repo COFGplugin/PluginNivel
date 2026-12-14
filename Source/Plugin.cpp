@@ -86,6 +86,35 @@ namespace
         }
         return g;
     }
+
+    // Busca, en un mapa de ganancias anterior, la ganancia de la seccion vieja
+    // que mas se superpone (en muestras) con el rango nuevo [s, e). Esto es lo
+    // que le permite al candado azul "recordar" la ganancia correcta de una
+    // seccion aunque la cantidad de secciones haya cambiado al redividir (p.ej.
+    // al mover Sensibilidad) - antes se exigia que el numero de secciones fuera
+    // IGUAL para heredar algo, y si no, se reseteaba a 1.0 (volumen crudo), lo
+    // cual deshacia cualquier atenuacion previa con solo redividir. Comparando
+    // por posicion en vez de por indice, una seccion que practicamente no
+    // cambio de lugar sigue heredando su ganancia aunque el conteo total varie.
+    inline float inheritedGainFor (const GainMap& oldMap, int64_t s, int64_t e, float fallback) noexcept
+    {
+        if (oldMap.count <= 0)
+            return fallback;
+        int bestJ = -1;
+        int64_t bestOverlap = 0;
+        for (int j = 0; j < oldMap.count; ++j)
+        {
+            const int64_t os = oldMap.start[j];
+            const int64_t oe = (j + 1 < oldMap.count) ? oldMap.start[j + 1] : oldMap.length;
+            const int64_t ov = std::min (e, oe) - std::max (s, os);
+            if (ov > bestOverlap)
+            {
+                bestOverlap = ov;
+                bestJ = j;
+            }
+        }
+        return (bestJ >= 0) ? oldMap.gain[bestJ] : fallback;
+    }
 }
 
 class NivelPluginEditor;
@@ -507,7 +536,6 @@ public:
         const bool   nivelGateOn    = isoEnabled && nivelGateEnableParam->load() > 0.5f;
         const double nivelThreshLin = juce::Decibels::decibelsToGain ((double) nivelThreshParam->load());
         const GainMap oldMap = getGainMapCopy();
-        const bool haveOldMap = (oldMap.count == m.count);
         for (int k = 0; k < m.count; ++k)
         {
             const int64_t s = b[(size_t) k], e = b[(size_t) k + 1];
@@ -542,8 +570,9 @@ public:
             {
                 // AZUL: por debajo de ella, "Nivelar" no sube nada - se queda
                 // tal como estaba (lo que ya hizo la roja en una pasada
-                // anterior, o crudo si nunca se habia tocado).
-                m.gain[k] = haveOldMap ? oldMap.gain[k] : 1.0f;
+                // anterior, o crudo si nunca se habia tocado). Se busca por
+                // POSICION (no por indice), asi que sobrevive a un redividir.
+                m.gain[k] = inheritedGainFor (oldMap, s, e, 1.0f);
             }
             else
             {
@@ -588,7 +617,6 @@ public:
         if (sectionOverride.size() != (size_t) newCount)
             sectionOverride.assign ((size_t) newCount, kOvAuto);
         const GainMap oldMap = getGainMapCopy();
-        const bool haveOldMap = (oldMap.count == newCount);
         GainMap m;
         m.length = len;
         m.count  = newCount;
@@ -614,8 +642,9 @@ public:
             }
             if (ov == kOvFollowPrev)
             {
-                // "Aplicar" no decide esto - se deja como estaba (lo calcula "Nivelar").
-                m.gain[k] = haveOldMap ? oldMap.gain[k] : 1.0f;
+                // "Aplicar" no decide esto - se deja como estaba (lo calcula
+                // "Nivelar"). Se busca por POSICION, no por indice.
+                m.gain[k] = inheritedGainFor (oldMap, s, e, 1.0f);
                 continue;
             }
             // Igual que en analyze(): se recalcula en fresco cada vez.
@@ -624,7 +653,7 @@ public:
             else
                 // Arriba del umbral: eso es trabajo de "Nivelar", no de "Aplicar".
                 // Se deja como estaba (1.0 si todavia no se ha nivelado nada).
-                m.gain[k] = haveOldMap ? oldMap.gain[k] : 1.0f;
+                m.gain[k] = inheritedGainFor (oldMap, s, e, 1.0f);
         }
         setGainMap (m, true);
         cutsDirty = false;

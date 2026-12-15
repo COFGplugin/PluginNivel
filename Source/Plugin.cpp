@@ -4,6 +4,7 @@
 #include "LicenseDialog.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cmath>
 #include <cstdint>
@@ -17,7 +18,11 @@
 namespace
 {
     constexpr double  kMaxCaptureSeconds = 600.0; // tope de grabacion: 10 minutos, a cualquier sample rate
-    constexpr int64_t kDefaultMaxCaptureSamples = 48000LL * (int64_t) kMaxCaptureSeconds;
+    // +1 para que coincida EXACTO con lo que pide prepareToPlay() a 48 kHz
+    // ((int64_t) (kMaxCaptureSeconds * sampleRate) + 1). Sin ese +1, el primer
+    // prepareToPlay() a 48 kHz siempre creia que hacia falta un buffer mas
+    // grande y lo re-creaba en blanco.
+    constexpr int64_t kDefaultMaxCaptureSamples = 48000LL * (int64_t) kMaxCaptureSeconds + 1;
     // Tope de secciones por captura. Con archivos largos y sensibilidad fina
     // (percusion densa, p.ej. congas de varios minutos) 1024 se quedaba corto
     // y se llegaba al limite en silencio: "Dividir Automaticamente" lo
@@ -143,7 +148,8 @@ namespace
 
 class NivelPluginEditor;
 
-class NivelPluginProcessor : public juce::AudioProcessor
+class NivelPluginProcessor : public juce::AudioProcessor,
+                             private juce::Timer
 {
 public:
     NivelPluginProcessor()
@@ -164,6 +170,14 @@ public:
         isoThreshParam  = apvts.getRawParameterValue ("isothresh");
         isoAttenParam   = apvts.getRawParameterValue ("isoatten");
         isoAttenDbParam = apvts.getRawParameterValue ("isoattendb");
+        // Busqueda de la posicion de una captura (ver runPendingLocate()):
+        // se hace en el hilo de mensajes, nunca en el hilo de audio.
+        startTimerHz (10);
+    }
+
+    ~NivelPluginProcessor() override
+    {
+        stopTimer();
     }
 
     static juce::AudioProcessorValueTreeState::ParameterLayout createLayout()
@@ -221,15 +235,16 @@ public:
 
         // El tope de captura es en SEGUNDOS (kMaxCaptureSeconds), no en muestras fijas:
         // a mayor sample rate, se necesitan mas muestras para cubrir los mismos minutos.
+        //
+        // Si hace falta mas espacio, el buffer CRECE conservando lo que ya
+        // tiene. Antes se re-creaba en blanco (y se ponia captureLen=0): si el
+        // host llamaba a prepareToPlay() DESPUES de cargar el proyecto
+        // (setStateInformation), la captura recien restaurada se borraba.
         const int64_t needed = (int64_t) (kMaxCaptureSeconds * sampleRate) + 1;
         if (needed > maxCaptureSamples.load())
         {
+            capture.resize ((size_t) needed, 0.0f);
             maxCaptureSamples.store (needed);
-            capture.assign ((size_t) needed, 0.0f);
-            captureLen.store (0);
-            seqPos.store (0);
-            hasStart.store (false);
-            capturing.store (false);
             ++revision;
         }
     }
@@ -323,6 +338,16 @@ public:
             {
                 if (! hasStart.load())
                 {
+                    // "Continuar Captura" sobre una captura cuya posicion en
+                    // el proyecto todavia no se conoce (ver runPendingLocate()):
+                    // primero hay que ubicarla. Si se anclara aqui, se
+                    // escribiria el audio nuevo ENCIMA del comienzo de la
+                    // captura existente, en el lugar equivocado.
+                    if (bufferValid.load() && captureLen.load() > 0)
+                    {
+                        feedLocator (data, n, hostPos);
+                        return;
+                    }
                     captureStartHost.store (hostPos);
                     hasStart.store (true);
                 }
@@ -410,6 +435,17 @@ public:
 
         if (! license.isActivated())
             return;
+
+        // Captura restaurada cuya posicion en el proyecto no se conoce todavia:
+        // mientras el usuario reproduce la pista, se toma un pedazo del audio
+        // que entra para ubicarlo dentro de la captura (runPendingLocate()).
+        // Hasta que quede ubicada, el audio pasa tal cual (sin procesar) -
+        // nunca corrido en el tiempo.
+        if (havePos && playing && ! hasStart.load() && bufferValid.load() && captureLen.load() > 0)
+        {
+            feedLocator (data, n, hostPos);
+            return;
+        }
 
         // REPRODUCCION - Aplicar ganancia SIEMPRE ON, ya no se puede apagar
         if (! havePos || ! playing || ! hasStart.load())
@@ -1019,6 +1055,56 @@ public:
     }
     bool isPunchArmed() const noexcept { return punchArmed.load(); }
 
+    // Hay una captura restaurada pero todavia no se sabe en que punto del
+    // proyecto empieza (proyectos guardados con una version anterior que no
+    // guardaba esa posicion si no se habia dado "Nivelar").
+    bool needsLocate() const noexcept
+    {
+        return bufferValid.load() && captureLen.load() > 0 && ! hasStart.load();
+    }
+    // Varios intentos seguidos sin poder ubicarla (p.ej. se movio o edito la
+    // pista en el DAW despues de capturar).
+    bool locateFailing() const noexcept { return locFailCount.load() >= 5; }
+
+    // Ubica la captura dentro del proyecto: busca el pedazo de audio que
+    // entro por la pista (tomado en feedLocator) dentro del audio capturado.
+    // Como la captura se grabo de esa misma pista, el pedazo aparece tal cual
+    // en un solo punto; de ahi sale la posicion exacta de inicio.
+    // Corre en el hilo de mensajes (Timer), nunca en el de audio.
+    void runPendingLocate()
+    {
+        const int st = locState.load (std::memory_order_acquire);
+        if (st == kLocCooldown)
+        {
+            if (--locCooldownTicks <= 0)
+                locState.store (kLocCollecting, std::memory_order_release);
+            return;
+        }
+        if (st != kLocReady)
+            return;
+        if (hasStart.load() || ! bufferValid.load())
+        {
+            locState.store (kLocCollecting, std::memory_order_release);
+            return;
+        }
+        const int64_t k = findProbeInCapture();
+        if (k >= 0)
+        {
+            captureStartHost.store (probeHostStart - k);
+            hasStart.store (true);
+            locFailCount.store (0);
+            ++revision;
+            locState.store (kLocCollecting, std::memory_order_release);
+        }
+        else
+        {
+            locFailCount.fetch_add (1);
+            ++revision;
+            locCooldownTicks = 10; // ~1 s antes de intentar con otro pedazo
+            locState.store (kLocCooldown, std::memory_order_release);
+        }
+    }
+
     juce::AudioProcessorEditor* createEditor() override;
     bool hasEditor() const override { return true; }
     const juce::String getName() const override { return "NivelPlugin"; }
@@ -1055,12 +1141,20 @@ public:
         // de darle "Nivelar"). Antes solo se guardaban junto con el mapa de
         // ganancias, asi que una captura sin analizar los perdia al
         // recargar el proyecto -- ver el comentario en setStateInformation().
+        //
+        // Solo se guarda si la posicion se CONOCE de verdad (hasStart). Si no
+        // se conoce, no se inventa: se omite, y al cargar se vuelve a ubicar
+        // sola (runPendingLocate). 'cstartOk' marca que el valor es confiable
+        // (las versiones anteriores podian guardar un 0 inventado).
         const int64_t lenForMeta = captureLen.load();
-        if (bufferValid.load() && lenForMeta > 0)
+        const bool haveSomething = (m.count > 0 && m.length > 0) || (bufferValid.load() && lenForMeta > 0);
+        if (haveSomething && hasStart.load())
         {
-            state.setProperty ("cstart", (juce::int64) captureStartHost.load(), nullptr);
-            state.setProperty ("csr",    captureSR.load(), nullptr);
+            state.setProperty ("cstart",   (juce::int64) captureStartHost.load(), nullptr);
+            state.setProperty ("cstartOk", true, nullptr);
         }
+        if (haveSomething && captureSR.load() > 0.0)
+            state.setProperty ("csr", captureSR.load(), nullptr);
         // Audio crudo capturado: se guarda comprimido junto con el proyecto.
         // Sin esto, cerrar y reabrir la sesion del DAW (o simplemente recargar
         // el plugin al instalar una compilacion nueva) borraba por completo el
@@ -1171,8 +1265,30 @@ public:
         }
 
         captureLen.store (haveMap ? m.length : rawLen);
-        captureStartHost.store ((int64_t) (juce::int64) vt.getProperty ("cstart", 0));
-        hasStart.store (true);
+        int64_t fallbackStartIfRawFails = 0;
+        // Posicion de la captura en el proyecto ('cstart'). Se confia en ella si:
+        //  - viene marcada como confiable ('cstartOk', versiones nuevas), o
+        //  - es distinta de 0 (las versiones anteriores solo escribian un valor
+        //    real distinto de 0), o
+        //  - no hay audio crudo guardado (entonces no hay forma de re-ubicarla,
+        //    y se usa tal cual, como siempre).
+        // Si falta, o es un 0 sin marca con audio crudo guardado, NO se inventa:
+        // queda "por ubicar" y se ubica sola en cuanto se reproduce la pista.
+        // ANTES se asumia 0 cuando faltaba: el plugin creia que la pista
+        // empezaba en el segundo 0 del proyecto, y al exportar salia el audio
+        // corrido en el tiempo (se "mochaba" el comienzo) o completamente sin
+        // procesar si la pista arrancaba mas adelante en la cancion.
+        {
+            const bool hasProp = vt.hasProperty ("cstart");
+            const int64_t cs   = (int64_t) (juce::int64) vt.getProperty ("cstart", 0);
+            const bool marked  = (bool) vt.getProperty ("cstartOk", false);
+            const bool trusted = (hasProp && (marked || cs != 0)) || ! haveRawProp;
+            captureStartHost.store (trusted ? cs : 0);
+            hasStart.store (trusted);
+            fallbackStartIfRawFails = hasProp ? cs : 0;
+        }
+        locState.store (kLocCollecting, std::memory_order_release);
+        locFailCount.store (0);
         captureSR.store ((double) vt.getProperty ("csr", 0.0));
         cuts.clear();
         if (haveMap)
@@ -1215,6 +1331,14 @@ public:
                     cachedCompressedForRev = captureRev.load (std::memory_order_acquire);
                 }
             }
+        }
+        // Si el audio crudo no se pudo leer, no hay nada contra que ubicar la
+        // captura: se vuelve al comportamiento de siempre (usar 'cstart' tal
+        // cual, o 0) para que al menos el mapa de ganancias se aplique.
+        if (! bufferValid.load() && ! hasStart.load())
+        {
+            captureStartHost.store (fallbackStartIfRawFails);
+            hasStart.store (true);
         }
         ++revision;
     }
@@ -1297,6 +1421,88 @@ private:
         }
         ++revision;
     }
+    void timerCallback() override
+    {
+        runPendingLocate();
+    }
+
+    // Hilo de AUDIO: junta un pedazo continuo del audio que entra por la
+    // pista (sin silencio) para ubicar la captura. No reserva memoria.
+    void feedLocator (const float* in, int n, int64_t hostPos) noexcept
+    {
+        if (locState.load (std::memory_order_acquire) != kLocCollecting)
+            return;
+        if (probeFill > 0 && hostPos != probeNextHost)
+            probeFill = 0; // el transporte salto: se empieza de nuevo
+        if (probeFill == 0)
+            probeHostStart = hostPos;
+        const int take = std::min (n, kProbeLen - probeFill);
+        std::copy (in, in + take, probe.begin() + probeFill);
+        probeFill += take;
+        probeNextHost = hostPos + take;
+        if (probeFill < kProbeLen)
+            return;
+        probeFill = 0;
+        double e = 0.0;
+        for (int i = 0; i < kProbeLen; ++i)
+            e += (double) probe[(size_t) i] * (double) probe[(size_t) i];
+        if (std::sqrt (e / (double) kProbeLen) < 1.0e-3) // casi silencio: no sirve para ubicar
+            return;
+        locState.store (kLocReady, std::memory_order_release);
+    }
+
+    // Hilo de MENSAJES: posicion (dentro de la captura) donde aparece el
+    // pedazo, o -1 si no aparece o aparece en mas de un lugar (ambiguo).
+    int64_t findProbeInCapture() const
+    {
+        const int64_t len = std::min<int64_t> (captureLen.load(), (int64_t) capture.size());
+        if (len < kProbeLen)
+            return -1;
+        const float* c = capture.data();
+        const float* p = probe.data();
+        int a = 0;
+        double energy = 0.0;
+        for (int i = 0; i < kProbeLen; ++i)
+        {
+            energy += (double) p[i] * (double) p[i];
+            if (std::abs (p[i]) > std::abs (p[a]))
+                a = i;
+        }
+        const float  pa        = p[a];
+        const float  anchorTol = 0.01f * std::abs (pa) + 1.0e-6f;
+        const double maxErr    = energy * 1.0e-4; // diferencia de -40 dB o menos = mismo audio
+        int64_t best = -1, minK = -1, maxK = -1;
+        double  bestErr = maxErr;
+        for (int64_t k = 0; k + kProbeLen <= len; ++k)
+        {
+            if (std::abs (c[k + a] - pa) > anchorTol)
+                continue;
+            double err = 0.0;
+            int i = 0;
+            for (; i < kProbeLen; ++i)
+            {
+                const double d = (double) c[k + i] - (double) p[i];
+                err += d * d;
+                if (err > maxErr)
+                    break;
+            }
+            if (i < kProbeLen)
+                continue;
+            if (minK < 0) minK = k;
+            maxK = k;
+            if (best < 0 || err < bestErr)
+            {
+                best = k;
+                bestErr = err;
+            }
+        }
+        // Si el mismo pedazo aparece en dos lugares distintos de la captura
+        // (p.ej. un loop copiado y pegado), no se adivina: se espera otro.
+        if (best >= 0 && maxK - minK > 64)
+            return -1;
+        return best;
+    }
+
     void setGainMap (const GainMap& m, bool isAnalyzed)
     {
         {
@@ -1372,6 +1578,16 @@ private:
     std::atomic<int64_t>  punchStart { 0 }, punchEnd { 0 };
     std::atomic<int64_t>  punchLastIdx { -1 };
     std::atomic<int64_t>  playheadIdx { kNoPlayhead };
+    // Ubicacion automatica de una captura restaurada sin posicion conocida.
+    static constexpr int kProbeLen = 4096;
+    enum : int { kLocCollecting = 0, kLocReady = 1, kLocCooldown = 2 };
+    std::atomic<int>      locState { kLocCollecting };
+    std::atomic<int>      locFailCount { 0 };
+    int                   locCooldownTicks = 0;          // solo hilo de mensajes
+    std::array<float, kProbeLen> probe {};               // lo escribe el audio solo en kLocCollecting
+    int                   probeFill = 0;                 // solo hilo de audio
+    int64_t               probeHostStart = 0;            // publicado con locState (release/acquire)
+    int64_t               probeNextHost = 0;             // solo hilo de audio
     std::atomic<double>   currentSR { 48000.0 };
     std::atomic<double>   captureSR { 0.0 };
     std::atomic<int64_t>  maxCaptureSamples { kDefaultMaxCaptureSamples };
@@ -1552,6 +1768,10 @@ public:
             status = T ("● Regrabando selección… dale Play en el DAW");
         else if (proc.isCapturing())
             status = T ("● Capturando… ") + juce::String ((double) len / sr, 1) + " s";
+        else if (proc.needsLocate())
+            status = proc.locateFailing()
+                ? T ("⚠ No se pudo ubicar esta captura en el proyecto (¿se movió o editó la pista?). Vuelve a capturarla.")
+                : T ("⚠ Dale Play a la pista unos segundos para ubicar la captura. No exportes todavía.");
         else if (len > 0)
         {
             status = juce::String ((double) len / sr, 1) + " s  |  " + juce::String (proc.getCuts().size() + 1)
@@ -1569,7 +1789,7 @@ public:
         }
         auto tmp = area;
         const auto statusR = tmp.removeFromBottom (18).reduced (6, 0);
-        g.setColour ((proc.isCapturing() || proc.isPunchArmed()) ? juce::Colour (0xffff5c5c) : juce::Colour (0xff9aa4b1));
+        g.setColour ((proc.isCapturing() || proc.isPunchArmed() || proc.needsLocate()) ? juce::Colour (0xffff5c5c) : juce::Colour (0xff9aa4b1));
         g.setFont (12.0f);
         g.drawText (status, statusR, juce::Justification::centredRight, false);
     }

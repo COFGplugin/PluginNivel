@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <array>
+#include <set>
 #include <atomic>
 #include <cmath>
 #include <cstdint>
@@ -37,7 +38,22 @@ namespace
     constexpr int     kScrollH           = 14;
 
     // Modo aislamiento: estado forzado por seccion (Alt+click + botones).
-    enum : int8_t { kOvAuto = 0, kOvFollowPrev = 1, kOvKeep = 2 };
+    enum : int8_t { kOvAuto = 0, kOvFollowPrev = 1, kOvKeep = 2, kOvAtten = 3, kOvErase = 4 };
+
+    // BLOQUEO: un rango fijo del audio [s, e) cuya ganancia ya quedo decidida
+    // por el usuario (atenuada con Aplicar/Nivelar en modo aislamiento,
+    // eliminada, "Mantener" o "Igual al anterior"). Sus bordes son cortes
+    // FIJOS: redividir (con cualquier Sensibilidad o Umbral de silencio),
+    // Nivelar o Aplicar de nuevo NUNCA los quitan ni los mueven, y la
+    // seccion nunca vuelve a su volumen original por su cuenta. Solo cambia
+    // si el usuario lo decide (Mantener/Igual al anterior encima, quitar su
+    // linea a mano, Deshacer o Limpiar).
+    struct Lock
+    {
+        int64_t s = 0, e = 0;
+        int8_t  kind = kOvKeep;
+        float   gain = 1.0f; // solo se usa en kOvAtten
+    };
 
     juce::String T (const char* utf8) { return juce::String::fromUTF8 (utf8); }
 
@@ -500,7 +516,7 @@ public:
         seqPos.store (0);
         lastCaptureIdx.store (-1);
         cuts.clear();
-        sectionOverride.assign (1, kOvAuto);
+        locks.clear();
         cutsDirty = false;
         undoStack.clear();
         redoStack.clear();
@@ -530,7 +546,7 @@ public:
         seqPos.store (0);
         lastCaptureIdx.store (-1);
         cuts.clear();
-        sectionOverride.assign (1, kOvAuto);
+        locks.clear();
         cutsDirty = false;
         undoStack.clear();
         redoStack.clear();
@@ -553,9 +569,8 @@ public:
         if (len <= 0)
             return false;
         pushUndo();
-        // Zero-cross SIEMPRE ON
-        for (auto& c : cuts)
-            c = snapToZeroCrossing (c);
+        // Zero-cross SIEMPRE ON (menos en los bordes de bloqueos, que son fijos)
+        snapFreeCuts();
         normaliseCuts (len);
         std::vector<int64_t> b;
         b.push_back (0);
@@ -566,41 +581,42 @@ public:
         m.count  = (int) b.size() - 1;
         m.minLen = len;
         const double targetLin = juce::Decibels::decibelsToGain ((double) targetParam->load());
-        if (sectionOverride.size() != (size_t) m.count)
-            sectionOverride.assign ((size_t) m.count, kOvAuto);
         const bool   isoEnabled   = isoEnableParam->load() > 0.5f;
         const double isoThreshLin = juce::Decibels::decibelsToGain ((double) isoThreshParam->load());
         const bool   isoAttenMode = isoAttenParam->load() > 0.5f; // true = Atenuar, false = Dejar igual
         const double isoAttenLin  = juce::Decibels::decibelsToGain ((double) isoAttenDbParam->load());
+        // Las secciones ya atenuadas siguen la Atenuacion (dB) actual.
+        if (isoEnabled && isoAttenMode)
+            for (auto& L : locks)
+                if (L.kind == kOvAtten)
+                    L.gain = (float) isoAttenLin;
+        std::vector<Lock> newLocks;
         for (int k = 0; k < m.count; ++k)
         {
             const int64_t s = b[(size_t) k], e = b[(size_t) k + 1];
-            float peak = 0.0f;
-            for (int64_t j = s; j < e; ++j)
-                peak = std::max (peak, std::abs (capture[(size_t) j]));
             m.start[k] = s;
             m.minLen   = std::min (m.minLen, e - s);
 
-            const int8_t ov = sectionOverride[(size_t) k];
-            if (ov == kOvKeep)
+            // Bloqueada: su ganancia ya esta decidida, Nivelar no la toca.
+            if (const Lock* L = lockFor (s, e))
             {
-                m.gain[k] = 1.0f; // Mantener: no se toca esta seccion bajo ningun caso
+                m.gain[k] = lockedGain (*L, k > 0 ? m.gain[k - 1] : 1.0f);
                 continue;
             }
-            if (ov == kOvFollowPrev)
-            {
-                // Igual al anterior: copia la ganancia que "Nivelar" le acaba de
-                // calcular a la seccion inmediatamente anterior (o 1.0 si es la
-                // primera seccion, que no tiene anterior).
-                m.gain[k] = (k > 0) ? m.gain[k - 1] : 1.0f;
-                continue;
-            }
-            // Se recalcula SIEMPRE en fresco contra los umbrales actuales
-            // (nada queda "pegado" de una division anterior).
+            float peak = 0.0f;
+            for (int64_t j = s; j < e; ++j)
+                peak = std::max (peak, std::abs (capture[(size_t) j]));
             if (isoEnabled && peak <= (float) isoThreshLin)
             {
-                // ROJO: atenua (o deja igual) esta pasada, pase lo que pase.
-                m.gain[k] = isoAttenMode ? (float) isoAttenLin : 1.0f;
+                // ROJO: se atenua y queda BLOQUEADA (ya no vuelve aunque se
+                // cambie el umbral, la sensibilidad o se redivida).
+                if (isoAttenMode)
+                {
+                    m.gain[k] = (float) isoAttenLin;
+                    newLocks.push_back ({ s, e, kOvAtten, m.gain[k] });
+                }
+                else
+                    m.gain[k] = 1.0f;
             }
             else
             {
@@ -608,6 +624,8 @@ public:
                 m.gain[k] = (peak > kSilenceFloor) ? (float) (targetLin / (double) peak) : 1.0f;
             }
         }
+        for (const auto& nl : newLocks)
+            putLock (nl);
         setGainMap (m, true);
         cutsDirty = false;
         ++revision;
@@ -615,11 +633,10 @@ public:
     }
 
     // Boton "Aplicar" de Modo aislamiento: atenua (o deja igual, segun el switch)
-    // unicamente las secciones que hoy quedan clasificadas como aisladas (bajo el
-    // umbral). A proposito NO requiere haberle dado "Nivelar" antes: el flujo real
-    // es aislar primero y nivelar despues (o al reves, las dos formas funcionan).
-    // Lo que "Aplicar" no toca (arriba del umbral, Igual al anterior, Mantener)
-    // se deja tal cual estaba (1.0 si todavia no se ha nivelado nada).
+    // las secciones que hoy quedan bajo el umbral, y las BLOQUEA (ya no vuelven
+    // a su volumen original por nada). A proposito NO requiere haberle dado
+    // "Nivelar" antes. Lo que "Aplicar" no toca (arriba del umbral) se deja
+    // tal cual estaba (1.0 si todavia no se ha nivelado nada).
     bool applyIsolationAttenuation()
     {
         if (! license.isActivated())
@@ -630,59 +647,52 @@ public:
         if (len <= 0)
             return false;
         pushUndo();
-        // Mismos cortes que usaria "Nivelar" (snap a cruce por cero + fusion de
-        // cortes demasiado pegados): si no se normalizan igual aqui, el numero de
-        // secciones puede no coincidir despues cuando se le de "Nivelar", y eso
-        // le hacia perder lo que "Aplicar" ya habia hecho.
-        for (auto& c : cuts)
-            c = snapToZeroCrossing (c);
+        snapFreeCuts();
         normaliseCuts (len);
         std::vector<int64_t> b;
         b.push_back (0);
         b.insert (b.end(), cuts.begin(), cuts.end());
         b.push_back (len);
-        const int newCount = (int) b.size() - 1;
-        if (sectionOverride.size() != (size_t) newCount)
-            sectionOverride.assign ((size_t) newCount, kOvAuto);
         const GainMap oldMap = getGainMapCopy();
         GainMap m;
         m.length = len;
-        m.count  = newCount;
+        m.count  = (int) b.size() - 1;
         m.minLen = len;
         const bool   isoEnabled   = isoEnableParam->load() > 0.5f;
         const double isoThreshLin = juce::Decibels::decibelsToGain ((double) isoThreshParam->load());
         const bool   isoAttenMode = isoAttenParam->load() > 0.5f; // true = Atenuar, false = Dejar igual
         const double isoAttenLin  = juce::Decibels::decibelsToGain ((double) isoAttenDbParam->load());
+        if (isoEnabled && isoAttenMode)
+            for (auto& L : locks)
+                if (L.kind == kOvAtten)
+                    L.gain = (float) isoAttenLin;
+        std::vector<Lock> newLocks;
         for (int k = 0; k < m.count; ++k)
         {
             const int64_t s = b[(size_t) k], e = b[(size_t) k + 1];
+            m.start[k] = s;
+            m.minLen   = std::min (m.minLen, e - s);
+            if (const Lock* L = lockFor (s, e))
+            {
+                m.gain[k] = lockedGain (*L, k > 0 ? m.gain[k - 1] : 1.0f);
+                continue;
+            }
             float peak = 0.0f;
             for (int64_t j = s; j < e; ++j)
                 peak = std::max (peak, std::abs (capture[(size_t) j]));
-            m.start[k] = s;
-            m.minLen   = std::min (m.minLen, e - s);
-
-            const int8_t ov = sectionOverride[(size_t) k];
-            if (ov == kOvKeep)
+            if (isoEnabled && peak <= (float) isoThreshLin && isoAttenMode)
             {
-                m.gain[k] = 1.0f;
-                continue;
+                m.gain[k] = (float) isoAttenLin;
+                newLocks.push_back ({ s, e, kOvAtten, m.gain[k] });
             }
-            if (ov == kOvFollowPrev)
-            {
-                // "Aplicar" no decide esto - se deja como estaba (lo calcula
-                // "Nivelar"). Se busca por POSICION, no por indice.
-                m.gain[k] = inheritedGainFor (oldMap, capture, s, e, 1.0f);
-                continue;
-            }
-            // Igual que en analyze(): se recalcula en fresco cada vez.
-            if (isoEnabled && peak <= (float) isoThreshLin)
-                m.gain[k] = isoAttenMode ? (float) isoAttenLin : 1.0f;
+            else if (isoEnabled && peak <= (float) isoThreshLin)
+                m.gain[k] = 1.0f; // "Dejar igual"
             else
                 // Arriba del umbral: eso es trabajo de "Nivelar", no de "Aplicar".
-                // Se deja como estaba (1.0 si todavia no se ha nivelado nada).
                 m.gain[k] = inheritedGainFor (oldMap, capture, s, e, 1.0f);
         }
+        for (const auto& nl : newLocks)
+            putLock (nl);
         setGainMap (m, true);
         cutsDirty = false;
         ++revision;
@@ -776,10 +786,14 @@ public:
         std::sort (found.begin(), found.end());
         found.erase (std::unique (found.begin(), found.end()), found.end());
         cuts = std::move (found);
+        // Los cortes nuevos se ajustan al cruce por cero; los bordes de las
+        // secciones BLOQUEADAS (atenuadas/eliminadas/forzadas) se agregan tal
+        // cual y nunca se quitan ni se mueven (normaliseCuts), y no queda
+        // ningun corte nuevo por dentro de ellas. Asi redividir con otra
+        // Sensibilidad o Umbral de silencio no puede "des-atenuar" nada.
         for (auto& c : cuts)
             c = snapToZeroCrossing (c);
         normaliseCuts (len);
-        sectionOverride.assign (cuts.size() + 1, kOvAuto); // dividir de nuevo borra los forzados, igual que las divisiones manuales
         cutsDirty = true;
         ++revision;
     }
@@ -790,9 +804,22 @@ public:
         if (pos <= 0 || pos >= len || (int) cuts.size() >= kMaxSections - 1)
             return;
         pushUndo();
+        // Un corte a mano DENTRO de una seccion bloqueada la parte en dos
+        // bloqueos iguales (no la desbloquea).
+        for (size_t i = 0; i < locks.size(); ++i)
+        {
+            if (pos > locks[i].s && pos < locks[i].e)
+            {
+                Lock right = locks[i];
+                right.s = pos;
+                locks[i].e = pos;
+                locks.insert (locks.begin() + (std::ptrdiff_t) i + 1, right);
+                break;
+            }
+        }
         cuts.push_back (pos);
         std::sort (cuts.begin(), cuts.end());
-        sectionOverride.assign (cuts.size() + 1, kOvAuto);
+        cuts.erase (std::unique (cuts.begin(), cuts.end()), cuts.end());
         cutsDirty = true;
         ++revision;
     }
@@ -802,8 +829,14 @@ public:
         if (i < 0 || i >= (int) cuts.size())
             return;
         pushUndo();
+        // Quitar A MANO (clic derecho) la linea de una seccion bloqueada es
+        // la forma explicita de desbloquearla: se quitan los bloqueos que
+        // usan ese borde.
+        const int64_t c = cuts[(size_t) i];
+        locks.erase (std::remove_if (locks.begin(), locks.end(),
+                                     [c] (const Lock& L) { return L.s == c || L.e == c; }),
+                     locks.end());
         cuts.erase (cuts.begin() + i);
-        sectionOverride.assign (cuts.size() + 1, kOvAuto);
         cutsDirty = true;
         ++revision;
     }
@@ -819,7 +852,9 @@ public:
         const int64_t hi = (i + 1 < (int) cuts.size() ? cuts[(size_t) i + 1] : len) - 1;
         if (hi < lo)
             return;
+        const int64_t old = cuts[(size_t) i];
         cuts[(size_t) i] = juce::jlimit (lo, hi, pos);
+        moveLockEdge (old, cuts[(size_t) i]); // arrastrar la linea mueve el borde del bloqueo con ella
         cutsDirty = true;
         ++revision;
     }
@@ -833,7 +868,9 @@ public:
         const int64_t hi = (i + 1 < (int) cuts.size() ? cuts[(size_t) i + 1] : len) - 1;
         if (hi < lo)
             return;
+        const int64_t old = cuts[(size_t) i];
         cuts[(size_t) i] = juce::jlimit (lo, hi, snapToZeroCrossing (cuts[(size_t) i]));
+        moveLockEdge (old, cuts[(size_t) i]);
         ++revision;
     }
 
@@ -884,58 +921,56 @@ public:
     // Modo aislamiento: forzado manual por seccion (Alt+click + botones Automatico/Nivelar/Aislar/Mantener)
     bool isIsolationEnabled() const noexcept { return isoEnableParam->load() > 0.5f; }
     float getIsolationThreshDb() const noexcept { return isoThreshParam->load(); }
-    std::vector<int8_t> getSectionOverrides() const { return sectionOverride; }
-    void setSectionOverride (int k, int8_t state)
+    // Estado de cada seccion segun los bloqueos (para la vista y los botones).
+    std::vector<int8_t> getSectionOverrides() const
     {
-        if (k < 0 || k >= (int) sectionOverride.size())
+        const int64_t len = captureLen.load();
+        std::vector<int64_t> b;
+        b.push_back (0);
+        b.insert (b.end(), cuts.begin(), cuts.end());
+        b.push_back (len);
+        std::vector<int8_t> out (b.size() > 1 ? b.size() - 1 : 1, kOvAuto);
+        for (size_t k = 0; k + 1 < b.size(); ++k)
+            if (const Lock* L = lockFor (b[k], b[k + 1]))
+                out[k] = L->kind;
+        return out;
+    }
+
+    // "Igual al anterior" / "Mantener" sobre UNA O VARIAS secciones a la vez.
+    // Quedan bloqueadas (sobreviven a redividir, Nivelar y Aplicar). Si TODAS
+    // las elegidas ya estaban en ese mismo estado, el boton las suelta
+    // (vuelven a ser automaticas en el proximo Nivelar).
+    void forceSections (const std::vector<int>& ks, int8_t state)
+    {
+        if (ks.empty() || (state != kOvKeep && state != kOvFollowPrev))
+            return;
+        std::vector<std::pair<int64_t, int64_t>> ranges;
+        for (int k : ks)
+        {
+            const auto r = getSectionRange (k);
+            if (r.second > r.first)
+                ranges.push_back (r);
+        }
+        if (ranges.empty())
             return;
         pushUndo();
-        sectionOverride[(size_t) k] = state;
-        // Efecto inmediato con solo tocar el boton (alt+clic para seleccionar la
-        // seccion y luego "Igual al anterior" o "Mantener"): no hace falta volver
-        // a darle "Nivelar" ni "Aplicar" para que se escuche el cambio - ni
-        // siquiera si todavia no se le ha dado "Nivelar"/"Aplicar" una sola vez
-        // a esta captura (antes se quedaba sin efecto audible hasta la proxima
-        // vez que se analizara; ahora arma un mapa de ganancias ahi mismo).
-        const int64_t len = captureLen.load();
-        GainMap m = getGainMapCopy();
-        if (m.count != (int) sectionOverride.size() && len > 0)
+        bool allAlready = true;
+        for (const auto& r : ranges)
         {
-            // El mapa guardado no coincide con las secciones de hoy (por
-            // ejemplo, se agrego/movio un corte a mano despues del ultimo
-            // "Nivelar"/"Aplicar"). ANTES esto reconstruia el mapa entero a
-            // ganancia 1.0 para TODAS las demas secciones - lo cual
-            // "recuperaba" (desatenuaba) todo lo que ya estaba bien, con solo
-            // forzar UNA seccion con "Mantener"/"Igual al anterior". Ahora se
-            // hereda la ganancia de cada seccion por POSICION (igual que en
-            // "Nivelar"/"Aplicar"), asi que lo demas se queda tal como estaba.
-            const GainMap prevMap = m;
-            std::vector<int64_t> b;
-            b.push_back (0);
-            b.insert (b.end(), cuts.begin(), cuts.end());
-            b.push_back (len);
-            GainMap nm{};
-            nm.length = len;
-            nm.count  = (int) b.size() - 1;
-            nm.minLen = len;
-            for (int i = 0; i < nm.count; ++i)
-            {
-                const int64_t s = b[(size_t) i], e = b[(size_t) i + 1];
-                nm.start[i] = s;
-                nm.minLen   = std::min (nm.minLen, e - s);
-                nm.gain[i]  = inheritedGainFor (prevMap, capture, s, e, 1.0f);
-            }
-            m = nm;
+            const Lock* L = lockFor (r.first, r.second);
+            if (L == nullptr || L->kind != state)
+                allAlready = false;
         }
-        if (m.count > 0 && k < m.count)
+        for (const auto& r : ranges)
         {
-            if (state == kOvKeep)
-                m.gain[k] = 1.0f;
-            else if (state == kOvFollowPrev)
-                m.gain[k] = (k > 0) ? m.gain[k - 1] : 1.0f;
-            setGainMap (m, true);
-            cutsDirty = false;
+            if (allAlready)
+                removeLocksIn (r.first, r.second);
+            else
+                putLock ({ r.first, r.second, state, 1.0f });
         }
+        // Efecto inmediato, sin tener que volver a Nivelar/Aplicar.
+        setGainMap (buildMapKeepingGains(), true);
+        cutsDirty = false;
         ++revision;
     }
 
@@ -974,57 +1009,35 @@ public:
     //     este segundo paso, la seccion sonaria otra vez al recargar el plugin,
     //     aunque en la vista se siga viendo en silencio (eso fue exactamente lo
     //     que se estaba viendo: se borraba de la imagen pero sonaba igual).
-    bool eraseSection (int k)
+    bool eraseSections (const std::vector<int>& ks)
     {
         if (! license.isActivated() || ! bufferValid.load())
             return false;
-        const auto range = getSectionRange (k);
-        if (range.second <= range.first)
+        std::vector<std::pair<int64_t, int64_t>> ranges;
+        for (int k : ks)
+        {
+            const auto r = getSectionRange (k);
+            if (r.second > r.first)
+                ranges.push_back (r);
+        }
+        if (ranges.empty())
             return false;
-        // La snapshot lleva el audio ORIGINAL de esta seccion (antes de
-        // borrarlo), para que Deshacer tambien lo recupere - no solo las
-        // ganancias de las demas secciones.
+        // Una sola entrada de Deshacer para todas, que lleva el audio ORIGINAL
+        // de cada seccion (Deshacer lo recupera, no solo las ganancias).
         {
             Snapshot snap = makeSnapshot();
-            snap.erasedAudioValid = true;
-            snap.erasedAudioStart = range.first;
-            snap.erasedAudioData.assign (capture.begin() + range.first, capture.begin() + range.second);
+            for (const auto& r : ranges)
+                snap.patches.push_back ({ r.first, std::vector<float> (capture.begin() + r.first,
+                                                                       capture.begin() + r.second) });
             pushUndo (std::move (snap));
         }
-        std::fill (capture.begin() + range.first, capture.begin() + range.second, 0.0f);
+        for (const auto& r : ranges)
+        {
+            std::fill (capture.begin() + r.first, capture.begin() + r.second, 0.0f);
+            putLock ({ r.first, r.second, kOvErase, 0.0f });
+        }
         captureRev.fetch_add (1, std::memory_order_relaxed);
-        GainMap m = getGainMapCopy();
-        if (m.count == (int) cuts.size() + 1 && k >= 0 && k < m.count)
-        {
-            m.gain[k] = 0.0f;
-        }
-        else
-        {
-            // El mapa actual no coincide con los cortes de hoy (todavia no se
-            // le ha dado "Nivelar" con estos cortes) - se arma uno nuevo, pero
-            // cada seccion HEREDA su ganancia anterior por solapamiento de
-            // posicion (inheritedGainFor), no un reseteo en bloque a 1.0: asi
-            // "Eliminar" en una seccion no revive (vuelve a 1.0) otras
-            // secciones que ya estaban atenuadas o eliminadas.
-            const GainMap prevMap = m;
-            std::vector<int64_t> b;
-            b.push_back (0);
-            b.insert (b.end(), cuts.begin(), cuts.end());
-            b.push_back (captureLen.load());
-            m = GainMap();
-            m.length = captureLen.load();
-            m.count  = (int) b.size() - 1;
-            m.minLen = m.length;
-            for (int i = 0; i < m.count; ++i)
-            {
-                const int64_t s = b[(size_t) i];
-                const int64_t e = (i + 1 < m.count) ? b[(size_t) i + 1] : m.length;
-                m.start[i] = s;
-                m.gain[i]  = (i == k) ? 0.0f : inheritedGainFor (prevMap, capture, s, e, 1.0f);
-                m.minLen   = std::min (m.minLen, e - s);
-            }
-        }
-        setGainMap (m, analyzed.load());
+        setGainMap (buildMapKeepingGains(), analyzed.load());
         ++revision;
         return true;
     }
@@ -1033,13 +1046,37 @@ public:
     // reemplazo de audio SOLO dentro del rango de la seccion k. Hay que darle
     // Play en el host para que efectivamente se regrabe; se desarma solo en
     // cuanto el transporte termina de pasar por todo el rango.
-    bool armPunchRecapture (int k)
+    bool armPunchRecapture (int kFirst, int kLast)
     {
         if (! license.isActivated() || ! bufferValid.load())
             return false;
-        const auto range = getSectionRange (k);
-        if (range.second <= range.first)
+        const auto r0 = getSectionRange (kFirst);
+        const auto r1 = getSectionRange (kLast);
+        const std::pair<int64_t, int64_t> range { r0.first, r1.second };
+        if (r0.second <= r0.first || r1.second <= r1.first || range.second <= range.first)
             return false;
+        // Lo que se va a regrabar trae audio NUEVO: si alguna de esas
+        // secciones estaba eliminada (bloqueada en silencio), se suelta y
+        // vuelve a sonar a 1.0 - si no, quedaria muda para siempre.
+        {
+            bool changed = false;
+            GainMap m = buildMapKeepingGains();
+            for (auto it = locks.begin(); it != locks.end();)
+            {
+                if (it->kind == kOvErase && it->s >= range.first && it->e <= range.second)
+                {
+                    for (int i = 0; i < m.count; ++i)
+                        if (m.start[i] >= it->s && m.start[i] < it->e)
+                            m.gain[i] = 1.0f;
+                    it = locks.erase (it);
+                    changed = true;
+                }
+                else
+                    ++it;
+            }
+            if (changed)
+                setGainMap (m, analyzed.load());
+        }
         punchStart.store (range.first);
         punchEnd.store (range.second);
         punchLastIdx.store (-1);
@@ -1134,6 +1171,14 @@ public:
             state.setProperty ("gmap",     s, nullptr);
             state.setProperty ("glen",     (juce::int64) m.length, nullptr);
             state.setProperty ("analyzed", analyzed.load(), nullptr);
+        }
+        if (! locks.empty())
+        {
+            juce::String ls;
+            for (const auto& L : locks)
+                ls << juce::String ((juce::int64) L.s) << ":" << juce::String ((juce::int64) L.e) << ":"
+                   << (int) L.kind << ":" << juce::String ((double) L.gain, 9) << ";";
+            state.setProperty ("locks", ls, nullptr);
         }
         // 'cstart'/'csr' hacen falta para restaurar la POSICION y la
         // frecuencia de muestreo de cualquier captura guardada, CON o SIN
@@ -1254,7 +1299,7 @@ public:
             captureLen.store (0);
             hasStart.store (false);
             cuts.clear();
-            sectionOverride.assign (1, kOvAuto);
+            locks.clear();
             undoStack.clear();
             redoStack.clear();
             setGainMap (GainMap(), false);
@@ -1294,7 +1339,39 @@ public:
         if (haveMap)
             for (int k = 1; k < m.count; ++k)
                 cuts.push_back (m.start[k]);
-        sectionOverride.assign (cuts.size() + 1, kOvAuto); // los forzados puntuales no se guardan, por simplicidad
+        // Secciones bloqueadas (atenuadas/eliminadas/forzadas): se guardan con
+        // el proyecto y se restauran tal cual.
+        locks.clear();
+        for (const auto& tok : juce::StringArray::fromTokens (vt.getProperty ("locks").toString(), ";", ""))
+        {
+            const auto f = juce::StringArray::fromTokens (tok, ":", "");
+            if (f.size() != 4)
+                continue;
+            Lock L;
+            L.s    = (int64_t) f[0].getLargeIntValue();
+            L.e    = (int64_t) f[1].getLargeIntValue();
+            L.kind = (int8_t) f[2].getIntValue();
+            L.gain = (float) f[3].getDoubleValue();
+            if (L.e > L.s && L.kind >= kOvFollowPrev && L.kind <= kOvErase)
+                putLock (L);
+        }
+        // Proyectos guardados ANTES de que existieran los bloqueos: se
+        // reconocen las secciones que ya estaban eliminadas (ganancia 0) o
+        // atenuadas por aislamiento (ganancia = Atenuacion actual) y se
+        // bloquean, para que tampoco se pierdan al redividir.
+        if (! vt.hasProperty ("locks") && haveMap)
+        {
+            const float attLin = (float) juce::Decibels::decibelsToGain ((double) isoAttenDbParam->load());
+            for (int k = 0; k < m.count; ++k)
+            {
+                const int64_t s0 = m.start[k];
+                const int64_t e0 = (k + 1 < m.count) ? m.start[k + 1] : m.length;
+                if (m.gain[k] == 0.0f)
+                    putLock ({ s0, e0, kOvErase, 0.0f });
+                else if (std::abs (m.gain[k] - attLin) <= 1.0e-6f * std::max (1.0f, attLin) && attLin < 1.0f)
+                    putLock ({ s0, e0, kOvAtten, m.gain[k] });
+            }
+        }
         undoStack.clear();
         redoStack.clear();
         setGainMap (haveMap ? m : GainMap(), haveMap && (bool) vt.getProperty ("analyzed", true));
@@ -1347,26 +1424,28 @@ public:
     nivel::License license;
 
 private:
+    struct AudioPatch
+    {
+        int64_t start = 0;
+        std::vector<float> data;
+    };
     struct Snapshot
     {
         std::vector<int64_t> cuts;
-        std::vector<int8_t>  overrides;
+        std::vector<Lock>    locks;
         GainMap map;
         bool analyzed = false;
         bool dirty = false;
-        // Si esta snapshot representa el contenido de audio de una zona
-        // puntual (p.ej. justo antes de que "Eliminar" la borrara), queda
-        // aqui para que Deshacer/Rehacer tambien puedan recuperar el audio,
-        // no solo cortes/ganancias.
-        bool erasedAudioValid = false;
-        int64_t erasedAudioStart = 0;
-        std::vector<float> erasedAudioData;
+        // Contenido de audio de zonas puntuales (p.ej. justo antes de que
+        // "Eliminar" las borrara), para que Deshacer/Rehacer tambien puedan
+        // recuperar el audio, no solo cortes/ganancias.
+        std::vector<AudioPatch> patches;
     };
     Snapshot makeSnapshot() const
     {
         Snapshot s;
         s.cuts      = cuts;
-        s.overrides = sectionOverride;
+        s.locks     = locks;
         s.map       = getGainMapCopy();
         s.analyzed  = analyzed.load();
         s.dirty     = cutsDirty;
@@ -1380,47 +1459,153 @@ private:
             undoStack.erase (undoStack.begin());
         redoStack.clear();
     }
-    // Si la snapshot que se va a aplicar (target) trae un parche de audio,
-    // el estado actual tambien necesita guardar su propio contenido de esa
-    // misma zona antes de pisarlo, para que la pila contraria (Rehacer tras
-    // un Deshacer, o viceversa) pueda devolverlo correctamente.
+    // Si la snapshot que se va a aplicar (target) trae parches de audio, el
+    // estado actual tambien guarda su propio contenido de esas mismas zonas
+    // antes de pisarlas, para que la pila contraria pueda devolverlo.
     Snapshot snapshotWithComplementaryPatch (const Snapshot& target) const
     {
         Snapshot cur = makeSnapshot();
-        if (target.erasedAudioValid)
+        for (const auto& p : target.patches)
         {
-            const int64_t s = target.erasedAudioStart;
-            const int64_t n = (int64_t) target.erasedAudioData.size();
-            if (s >= 0 && n > 0 && s + n <= (int64_t) capture.size())
-            {
-                cur.erasedAudioValid = true;
-                cur.erasedAudioStart = s;
-                cur.erasedAudioData.assign (capture.begin() + s, capture.begin() + s + n);
-            }
+            const int64_t st = p.start;
+            const int64_t n  = (int64_t) p.data.size();
+            if (st >= 0 && n > 0 && st + n <= (int64_t) capture.size())
+                cur.patches.push_back ({ st, std::vector<float> (capture.begin() + st, capture.begin() + st + n) });
         }
         return cur;
     }
 
     void restoreSnapshot (const Snapshot& s)
     {
-        cuts = s.cuts;
-        sectionOverride = s.overrides;
-        if (sectionOverride.size() != cuts.size() + 1)
-            sectionOverride.assign (cuts.size() + 1, kOvAuto);
+        cuts  = s.cuts;
+        locks = s.locks;
         setGainMap (s.map, s.analyzed);
         cutsDirty = s.dirty;
-        if (s.erasedAudioValid)
+        bool touched = false;
+        for (const auto& p : s.patches)
         {
-            const int64_t start = s.erasedAudioStart;
-            const int64_t n = (int64_t) s.erasedAudioData.size();
-            if (start >= 0 && n > 0 && start + n <= (int64_t) capture.size())
+            const int64_t st = p.start;
+            const int64_t n  = (int64_t) p.data.size();
+            if (st >= 0 && n > 0 && st + n <= (int64_t) capture.size())
             {
-                std::copy (s.erasedAudioData.begin(), s.erasedAudioData.end(), capture.begin() + start);
-                captureRev.fetch_add (1, std::memory_order_relaxed);
+                std::copy (p.data.begin(), p.data.end(), capture.begin() + st);
+                touched = true;
             }
         }
+        if (touched)
+            captureRev.fetch_add (1, std::memory_order_relaxed);
         ++revision;
     }
+
+    //--------------------------------------------------------------------------
+    // Bloqueos (ver struct Lock)
+    const Lock* lockFor (int64_t s, int64_t e) const
+    {
+        for (const auto& L : locks)
+            if (L.s <= s && e <= L.e)
+                return &L;
+        return nullptr;
+    }
+    static float lockedGain (const Lock& L, float prevGain)
+    {
+        switch (L.kind)
+        {
+            case kOvErase:      return 0.0f;
+            case kOvAtten:      return L.gain;
+            case kOvFollowPrev: return prevGain;
+            default:            return 1.0f; // kOvKeep
+        }
+    }
+    bool isLockEdge (int64_t c) const
+    {
+        for (const auto& L : locks)
+            if (L.s == c || L.e == c)
+                return true;
+        return false;
+    }
+    // Agrega un bloqueo; lo que se solape con el se recorta (nunca se enciman).
+    void putLock (const Lock& nl)
+    {
+        if (nl.e <= nl.s)
+            return;
+        std::vector<Lock> out;
+        for (const auto& L : locks)
+        {
+            if (L.e <= nl.s || L.s >= nl.e)
+            {
+                out.push_back (L);
+                continue;
+            }
+            if (L.s < nl.s) { Lock a = L; a.e = nl.s; out.push_back (a); }
+            if (L.e > nl.e) { Lock c = L; c.s = nl.e; out.push_back (c); }
+        }
+        out.push_back (nl);
+        std::sort (out.begin(), out.end(), [] (const Lock& x, const Lock& y) { return x.s < y.s; });
+        locks = std::move (out);
+    }
+    void removeLocksIn (int64_t s, int64_t e)
+    {
+        std::vector<Lock> out;
+        for (const auto& L : locks)
+        {
+            if (L.e <= s || L.s >= e)
+            {
+                out.push_back (L);
+                continue;
+            }
+            if (L.s < s) { Lock a = L; a.e = s; out.push_back (a); }
+            if (L.e > e) { Lock c = L; c.s = e; out.push_back (c); }
+        }
+        locks = std::move (out);
+    }
+    void moveLockEdge (int64_t from, int64_t to)
+    {
+        if (from == to)
+            return;
+        for (auto& L : locks)
+        {
+            if (L.s == from) L.s = to;
+            if (L.e == from) L.e = to;
+        }
+        locks.erase (std::remove_if (locks.begin(), locks.end(),
+                                     [] (const Lock& L) { return L.e <= L.s; }),
+                     locks.end());
+    }
+    // Ajusta al cruce por cero solo los cortes LIBRES (no los bordes de bloqueos).
+    void snapFreeCuts()
+    {
+        for (auto& c : cuts)
+            if (! isLockEdge (c))
+                c = snapToZeroCrossing (c);
+    }
+    // Mapa de ganancias para los cortes de hoy: lo bloqueado segun su
+    // bloqueo, y el resto HEREDA la ganancia que ya tenia (por la posicion de
+    // su pico, inheritedGainFor) - nada vuelve a 1.0 en bloque.
+    GainMap buildMapKeepingGains() const
+    {
+        const GainMap prev = getGainMapCopy();
+        const int64_t len = captureLen.load();
+        std::vector<int64_t> b;
+        b.push_back (0);
+        b.insert (b.end(), cuts.begin(), cuts.end());
+        b.push_back (len);
+        GainMap m;
+        m.length = len;
+        m.count  = std::min ((int) b.size() - 1, kMaxSections);
+        m.minLen = len;
+        for (int i = 0; i < m.count; ++i)
+        {
+            const int64_t s = b[(size_t) i], e = b[(size_t) i + 1];
+            m.start[i] = s;
+            m.minLen   = std::min (m.minLen, e - s);
+            if (const Lock* L = lockFor (s, e))
+                m.gain[i] = lockedGain (*L, i > 0 ? m.gain[i - 1] : 1.0f);
+            else
+                m.gain[i] = inheritedGainFor (prev, capture, s, e, 1.0f);
+        }
+        return m;
+    }
+
     void timerCallback() override
     {
         runPendingLocate();
@@ -1530,26 +1715,52 @@ private:
         }
         return idx;
     }
+    // Ordena los cortes y quita los que quedan demasiado pegados (< 10 ms).
+    // Los bordes de bloqueos son FIJOS: siempre quedan, en su posicion exacta,
+    // y ningun corte puede quedar por dentro de una seccion bloqueada.
     void normaliseCuts (int64_t len)
     {
         const int64_t minGap = std::max<int64_t> (1, (int64_t) (0.010 * currentSR.load()));
-        std::sort (cuts.begin(), cuts.end());
-        std::vector<int64_t> out;
-        int64_t last = 0;
+        locks.erase (std::remove_if (locks.begin(), locks.end(),
+                                     [len] (const Lock& L) { return L.s >= len || L.e <= L.s; }),
+                     locks.end());
+        for (auto& L : locks)
+            L.e = std::min (L.e, len);
+        std::set<int64_t> kept;
+        for (const auto& L : locks)
+        {
+            if (L.s > 0 && L.s < len) kept.insert (L.s);
+            if (L.e > 0 && L.e < len) kept.insert (L.e);
+        }
+        std::vector<int64_t> free;
         for (const auto c : cuts)
         {
-            if (c - last >= minGap && len - c >= minGap && (int) out.size() < kMaxSections - 1)
-            {
-                out.push_back (c);
-                last = c;
-            }
+            bool inside = false;
+            for (const auto& L : locks)
+                if (c > L.s && c < L.e) { inside = true; break; }
+            if (! inside && kept.count (c) == 0)
+                free.push_back (c);
         }
-        cuts = std::move (out);
+        std::sort (free.begin(), free.end());
+        for (const auto c : free)
+        {
+            if ((int) kept.size() >= kMaxSections - 1)
+                break;
+            if (c < minGap || len - c < minGap)
+                continue;
+            auto it = kept.lower_bound (c);
+            if (it != kept.end() && *it - c < minGap)
+                continue;
+            if (it != kept.begin() && c - *std::prev (it) < minGap)
+                continue;
+            kept.insert (c);
+        }
+        cuts.assign (kept.begin(), kept.end());
     }
 
     std::vector<float> capture;
     std::vector<int64_t> cuts;
-    std::vector<int8_t> sectionOverride { kOvAuto }; // 1 por seccion: kOvAuto/kOvFollowPrev/kOvKeep
+    std::vector<Lock> locks; // secciones bloqueadas (ver struct Lock), ordenadas y sin encimarse
     bool cutsDirty = false;
     std::vector<Snapshot> undoStack, redoStack;
     std::atomic<bool>     capturing { false };
@@ -1651,8 +1862,21 @@ public:
     }
     void setFollow (bool f) { follow = f; }
     // Modo aislamiento: seccion elegida con Alt+click, o -1 si ninguna.
-    int  getSelectedSection() const noexcept { return selectedSection; }
-    void clearSelectedSection() { selectedSection = -1; repaint(); }
+    // Secciones elegidas con Alt+click (varias). Se guardan como POSICIONES
+    // en el audio, no como numero de seccion: asi la seleccion sobrevive a
+    // redividir o agregar cortes (sigue marcando la seccion que contiene ese
+    // punto).
+    std::vector<int> getSelectedSections() const
+    {
+        const auto c = proc.getCuts();
+        std::vector<int> ks;
+        for (const auto a : selAnchors)
+            ks.push_back (sectionOfSample (c, a));
+        std::sort (ks.begin(), ks.end());
+        ks.erase (std::unique (ks.begin(), ks.end()), ks.end());
+        return ks;
+    }
+    void clearSelectedSection() { selAnchors.clear(); repaint(); }
     void paint (juce::Graphics& g) override
     {
         g.fillAll (juce::Colour (0xff15181c));
@@ -1693,14 +1917,21 @@ public:
             b.push_back (0);
             b.insert (b.end(), cutsCopy.begin(), cutsCopy.end());
             b.push_back (len);
-            if (proc.isIsolationEnabled() && selectedSection >= 0 && selectedSection < (int) b.size() - 1)
+            if (proc.isIsolationEnabled())
             {
-                const float xs = std::max (0.0f, sampleToX ((double) b[(size_t) selectedSection]));
-                const float xe = std::min ((float) getWidth(), sampleToX ((double) b[(size_t) selectedSection + 1]));
-                g.setColour (juce::Colour (0xffffffff).withAlpha (0.08f));
-                g.fillRect (juce::Rectangle<float> (xs, (float) area.getY(), xe - xs, (float) area.getHeight()));
-                g.setColour (juce::Colour (0xffffffff).withAlpha (0.5f));
-                g.drawRect (juce::Rectangle<float> (xs, (float) area.getY(), xe - xs, (float) area.getHeight()), 1.5f);
+                for (const int k : getSelectedSections())
+                {
+                    if (k < 0 || k >= (int) b.size() - 1)
+                        continue;
+                    const float xs = std::max (0.0f, sampleToX ((double) b[(size_t) k]));
+                    const float xe = std::min ((float) getWidth(), sampleToX ((double) b[(size_t) k + 1]));
+                    if (xe <= xs)
+                        continue;
+                    g.setColour (juce::Colour (0xffffffff).withAlpha (0.08f));
+                    g.fillRect (juce::Rectangle<float> (xs, (float) area.getY(), xe - xs, (float) area.getHeight()));
+                    g.setColour (juce::Colour (0xffffffff).withAlpha (0.5f));
+                    g.drawRect (juce::Rectangle<float> (xs, (float) area.getY(), xe - xs, (float) area.getHeight()), 1.5f);
+                }
             }
             if (showGains && map.count == (int) b.size() - 1)
             {
@@ -1813,10 +2044,36 @@ public:
         // (Automatico/Nivelar/Aislar/Mantener) con los botones del editor.
         if (e.mods.isAltDown() && proc.isIsolationEnabled() && e.y >= kRulerH)
         {
-            const int k = findSectionAt ((float) e.x);
-            // Alt+click de nuevo sobre la seccion ya seleccionada la deselecciona
-            // (asi se puede corregir una seleccion hecha por error).
-            selectedSection = (k == selectedSection) ? -1 : k;
+            // Alt+click: agrega o quita UNA seccion de la seleccion (se pueden
+            // elegir varias). Alt+Shift+click: agrega todas las secciones
+            // desde la ultima elegida hasta esta.
+            const auto c = proc.getCuts();
+            const int64_t len = proc.getCaptureLength();
+            const int64_t smp = juce::jlimit ((int64_t) 0, len - 1, (int64_t) xToSample ((float) e.x));
+            const int k = sectionOfSample (c, smp);
+            if (e.mods.isShiftDown() && ! selAnchors.empty())
+            {
+                const int k0 = sectionOfSample (c, selAnchors.back());
+                for (int j = std::min (k0, k); j <= std::max (k0, k); ++j)
+                {
+                    const int64_t s0 = (j == 0) ? 0 : c[(size_t) j - 1];
+                    const int64_t e0 = (j < (int) c.size()) ? c[(size_t) j] : len;
+                    bool have = false;
+                    for (const auto a : selAnchors)
+                        if (sectionOfSample (c, a) == j) { have = true; break; }
+                    if (! have)
+                        selAnchors.push_back ((s0 + e0) / 2);
+                }
+            }
+            else
+            {
+                const auto before = selAnchors.size();
+                selAnchors.erase (std::remove_if (selAnchors.begin(), selAnchors.end(),
+                                                  [&] (int64_t a) { return sectionOfSample (c, a) == k; }),
+                                  selAnchors.end());
+                if (selAnchors.size() == before)
+                    selAnchors.push_back (smp);
+            }
             repaint();
             return;
         }
@@ -1952,6 +2209,11 @@ private:
     }
     // Indice de seccion (0..cuts.size()) que contiene la muestra bajo x, con los
     // mismos limites {0, cuts..., len} que usan analyze() y el pintado de ganancias.
+    // Indice de la seccion (0..cuts.size()) que contiene la muestra 'smp'.
+    static int sectionOfSample (const std::vector<int64_t>& c, int64_t smp)
+    {
+        return (int) (std::upper_bound (c.begin(), c.end(), smp) - c.begin());
+    }
     int findSectionAt (float x) const
     {
         const auto c = proc.getCuts();
@@ -1969,8 +2231,12 @@ private:
         const auto fm  = proc.getFadeMs();
         if (len <= 0)
             cursorIdx = -1;
-        if (selectedSection >= 0 && selectedSection >= (int) proc.getCuts().size() + 1)
-            selectedSection = -1; // la seleccion no sobrevive a un cambio de secciones (nuevo corte, dividir, limpiar...)
+        // La seleccion SI sobrevive a redividir/agregar cortes (son posiciones
+        // en el audio); solo se descarta lo que ya quedo fuera de la captura
+        // (p.ej. tras "Limpiar").
+        selAnchors.erase (std::remove_if (selAnchors.begin(), selAnchors.end(),
+                                          [len] (int64_t a) { return a < 0 || a >= len; }),
+                          selAnchors.end());
         if (autoFit && len != lastLen)
             fitView();
         if (follow && ! autoFit && proc.isHostPlaying())
@@ -2060,8 +2326,13 @@ private:
             if (xe - xs < 10.0f)
                 continue;
             const float cx = (xs + xe) * 0.5f;
-            const juce::Colour c = ov[(size_t) k] == kOvFollowPrev ? juce::Colour (0xff4cc9f0)
-                                                                    : juce::Colour (0xffb0b6bf); // kOvKeep
+            // Punto de color = seccion BLOQUEADA: azul Igual al anterior, gris
+            // Mantener, rojo atenuada, rojo oscuro eliminada.
+            const int8_t st = ov[(size_t) k];
+            const juce::Colour c = st == kOvFollowPrev ? juce::Colour (0xff4cc9f0)
+                                 : st == kOvAtten      ? juce::Colour (0xffff5252)
+                                 : st == kOvErase      ? juce::Colour (0xff8b1e1e)
+                                                       : juce::Colour (0xffb0b6bf); // kOvKeep
             g.setColour (c);
             g.fillEllipse (cx - 4.0f, (float) area.getY() + 4.0f, 8.0f, 8.0f);
             g.setColour (juce::Colour (0xff15181c));
@@ -2131,7 +2402,7 @@ private:
     bool dragPushed = false;
     bool draggingCursor = false;
     int64_t cursorIdx = -1;
-    int selectedSection = -1;
+    std::vector<int64_t> selAnchors; // secciones elegidas (Alt+click), como posiciones en el audio
     uint32_t lastRev = 0xffffffffu;
     int64_t  lastLen = -1;
     float    lastFade = -1.0f;
@@ -2302,9 +2573,10 @@ public:
             }
         };
         isoApplyBtn.onClick = [this] { proc.applyIsolationAttenuation(); };
-        forceFollowPrevBtn.onClick = [this] { const int s = wave.getSelectedSection(); if (s >= 0) proc.setSectionOverride (s, kOvFollowPrev); };
-        forceKeepBtn.onClick       = [this] { const int s = wave.getSelectedSection(); if (s >= 0) proc.setSectionOverride (s, kOvKeep); };
-        eraseSectionBtn.onClick    = [this] { const int s = wave.getSelectedSection(); if (s >= 0) proc.eraseSection (s); };
+        // Estos botones actuan sobre TODAS las secciones elegidas (Alt+click).
+        forceFollowPrevBtn.onClick = [this] { proc.forceSections (wave.getSelectedSections(), kOvFollowPrev); };
+        forceKeepBtn.onClick       = [this] { proc.forceSections (wave.getSelectedSections(), kOvKeep); };
+        eraseSectionBtn.onClick    = [this] { proc.eraseSections (wave.getSelectedSections()); };
         punchRecaptureBtn.onClick  = [this]
         {
             if (proc.isPunchArmed())
@@ -2312,9 +2584,11 @@ public:
                 proc.cancelPunchRecapture();
                 return;
             }
-            const int s = wave.getSelectedSection();
-            if (s >= 0)
-                proc.armPunchRecapture (s);
+            // Regrabar: las secciones elegidas tienen que ir seguidas (un solo
+            // tramo continuo), para no regrabar sin querer lo que quede en medio.
+            const auto sel = wave.getSelectedSections();
+            if (isContiguous (sel))
+                proc.armPunchRecapture (sel.front(), sel.back());
         };
         captureBtn.onClick = [this]
         {
@@ -2545,6 +2819,15 @@ private:
             punchRecaptureBtn.setButtonText (proc.isPunchArmed() ? T ("Cancelar regrabación") : T ("Regrabar selección"));
         }
     }
+    static bool isContiguous (const std::vector<int>& ks)
+    {
+        if (ks.empty())
+            return false;
+        for (size_t i = 1; i < ks.size(); ++i)
+            if (ks[i] != ks[i - 1] + 1)
+                return false;
+        return true;
+    }
     static void layoutRow (juce::Rectangle<int> row,
                            std::initializer_list<std::pair<juce::Component*, float>> items,
                            int gap)
@@ -2613,22 +2896,32 @@ private:
             if (isoAttenDbEditor.getText() != cur)
                 isoAttenDbEditor.setText (cur, juce::dontSendNotification);
         }
-        const int  sel      = wave.getSelectedSection();
+        const auto sel      = wave.getSelectedSections();
         const bool isoOn    = proc.isIsolationEnabled();
-        const bool canForce = sel >= 0 && isoOn && activated;
+        const bool canForce = ! sel.empty() && isoOn && activated;
         for (auto* b : { &forceFollowPrevBtn, &forceKeepBtn })
             b->setEnabled (canForce);
         isoApplyBtn.setEnabled (isoOn && hasData && activated);
         const auto ov  = proc.getSectionOverrides();
-        const int8_t cur = (sel >= 0 && sel < (int) ov.size()) ? ov[(size_t) sel] : (int8_t) kOvAuto;
-        highlight (forceFollowPrevBtn, sel >= 0 && cur == kOvFollowPrev);
-        highlight (forceKeepBtn,       sel >= 0 && cur == kOvKeep);
+        // Resaltado = TODAS las elegidas estan en ese estado (otro clic las suelta).
+        auto allAre = [&] (int8_t st)
+        {
+            if (sel.empty())
+                return false;
+            for (const int k : sel)
+                if (k < 0 || k >= (int) ov.size() || ov[(size_t) k] != st)
+                    return false;
+            return true;
+        };
+        highlight (forceFollowPrevBtn, allAre (kOvFollowPrev));
+        highlight (forceKeepBtn,       allAre (kOvKeep));
         // "Eliminar" solo necesita una seccion elegida (no depende de haber
         // nivelado/aislado nada). "Regrabar seleccion" ademas se puede CANCELAR
         // en cualquier momento, asi que queda habilitado mientras esta armada
         // aunque en ese instante ya no haya una seccion seleccionada.
         eraseSectionBtn.setEnabled (canForce);
-        punchRecaptureBtn.setEnabled ((canForce || proc.isPunchArmed()) && ! proc.isCapturing() && ! proc.isArmed());
+        punchRecaptureBtn.setEnabled (((canForce && isContiguous (sel)) || proc.isPunchArmed())
+                                      && ! proc.isCapturing() && ! proc.isArmed());
         highlight (punchRecaptureBtn, proc.isPunchArmed());
         {
             const juce::String txt = proc.isPunchArmed()
@@ -2637,7 +2930,7 @@ private:
             if (punchRecaptureBtn.getButtonText() != txt)
                 punchRecaptureBtn.setButtonText (txt);
         }
-        if (! isoOn && sel >= 0)
+        if (! isoOn && ! sel.empty())
             wave.clearSelectedSection();
     }
     juce::LookAndFeel_V4 lnf;

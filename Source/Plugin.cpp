@@ -93,33 +93,51 @@ namespace
         return g;
     }
 
-    // Busca, en un mapa de ganancias anterior, la ganancia de la seccion vieja
-    // que mas se superpone (en muestras) con el rango nuevo [s, e). Esto es lo
-    // que le permite al candado azul "recordar" la ganancia correcta de una
-    // seccion aunque la cantidad de secciones haya cambiado al redividir (p.ej.
-    // al mover Sensibilidad) - antes se exigia que el numero de secciones fuera
-    // IGUAL para heredar algo, y si no, se reseteaba a 1.0 (volumen crudo), lo
-    // cual deshacia cualquier atenuacion previa con solo redividir. Comparando
-    // por posicion en vez de por indice, una seccion que practicamente no
-    // cambio de lugar sigue heredando su ganancia aunque el conteo total varie.
-    inline float inheritedGainFor (const GainMap& oldMap, int64_t s, int64_t e, float fallback) noexcept
+    // Busca, en un mapa de ganancias anterior, la ganancia que se le aplicaba a
+    // la MUESTRA MAS FUERTE (el pico) dentro del rango nuevo [s, e). Esto es lo
+    // que le permite a una seccion "recordar" su ganancia correcta aunque la
+    // cantidad de secciones haya cambiado al redividir (p.ej. al mover
+    // Sensibilidad, agregar un corte a mano, o borrar otra seccion) - antes se
+    // exigia que el numero de secciones fuera IGUAL para heredar algo, y si
+    // no, se reseteaba a 1.0 (volumen crudo), lo cual deshacia cualquier
+    // atenuacion previa con solo redividir.
+    //
+    // La primera version de esto comparaba por SOLAPAMIENTO (cuantas muestras
+    // en comun hay con cada seccion vieja) en vez de por indice. Eso arregló
+    // el reseteo en bloque, pero tiene su propia falla: un golpe corto seguido
+    // de una cola larga y silenciosa es, en cantidad de muestras, sobre todo
+    // silencio. Si los cortes se movieron apenas un poco desde el ultimo
+    // analisis, la seccion nueva del golpe puede terminar con MAS muestras en
+    // comun con una seccion vieja vecina y silenciosa que con la seccion vieja
+    // que de verdad correspondia a ese golpe - heredando entonces la ganancia
+    // (atenuada) de un vecino silencioso, aunque el golpe en si nunca debia
+    // atenuarse. Eso fue justo lo que paso: al borrar una seccion de silencio
+    // con "Eliminar", la seccion del golpe inmediatamente a su izquierda
+    // amanecia atenuada, como si estuvieran encadenadas.
+    //
+    // Anclar la busqueda al PICO real evita ese error: la identidad de una
+    // seccion para el oido la define su sonido mas fuerte, no cuanto silencio
+    // arrastra detras.
+    inline float inheritedGainFor (const GainMap& oldMap, const std::vector<float>& capture,
+                                    int64_t s, int64_t e, float fallback) noexcept
     {
-        if (oldMap.count <= 0)
+        if (oldMap.count <= 0 || e <= s)
             return fallback;
-        int bestJ = -1;
-        int64_t bestOverlap = 0;
-        for (int j = 0; j < oldMap.count; ++j)
+        const int64_t hi = std::min (e, (int64_t) capture.size());
+        int64_t peakPos = s;
+        float   peakVal = -1.0f;
+        for (int64_t t = s; t < hi; ++t)
         {
-            const int64_t os = oldMap.start[j];
-            const int64_t oe = (j + 1 < oldMap.count) ? oldMap.start[j + 1] : oldMap.length;
-            const int64_t ov = std::min (e, oe) - std::max (s, os);
-            if (ov > bestOverlap)
-            {
-                bestOverlap = ov;
-                bestJ = j;
-            }
+            const float v = std::abs (capture[(size_t) t]);
+            if (v > peakVal) { peakVal = v; peakPos = t; }
         }
-        return (bestJ >= 0) ? oldMap.gain[bestJ] : fallback;
+        int lo = 0, h = oldMap.count - 1;
+        while (lo < h)
+        {
+            const int mid = (lo + h + 1) / 2;
+            if (oldMap.start[mid] <= peakPos) lo = mid; else h = mid - 1;
+        }
+        return oldMap.gain[lo];
     }
 }
 
@@ -618,7 +636,7 @@ public:
             {
                 // "Aplicar" no decide esto - se deja como estaba (lo calcula
                 // "Nivelar"). Se busca por POSICION, no por indice.
-                m.gain[k] = inheritedGainFor (oldMap, s, e, 1.0f);
+                m.gain[k] = inheritedGainFor (oldMap, capture, s, e, 1.0f);
                 continue;
             }
             // Igual que en analyze(): se recalcula en fresco cada vez.
@@ -627,7 +645,7 @@ public:
             else
                 // Arriba del umbral: eso es trabajo de "Nivelar", no de "Aplicar".
                 // Se deja como estaba (1.0 si todavia no se ha nivelado nada).
-                m.gain[k] = inheritedGainFor (oldMap, s, e, 1.0f);
+                m.gain[k] = inheritedGainFor (oldMap, capture, s, e, 1.0f);
         }
         setGainMap (m, true);
         cutsDirty = false;
@@ -869,7 +887,7 @@ public:
                 const int64_t s = b[(size_t) i], e = b[(size_t) i + 1];
                 nm.start[i] = s;
                 nm.minLen   = std::min (nm.minLen, e - s);
-                nm.gain[i]  = inheritedGainFor (prevMap, s, e, 1.0f);
+                nm.gain[i]  = inheritedGainFor (prevMap, capture, s, e, 1.0f);
             }
             m = nm;
         }
@@ -966,7 +984,7 @@ public:
                 const int64_t s = b[(size_t) i];
                 const int64_t e = (i + 1 < m.count) ? b[(size_t) i + 1] : m.length;
                 m.start[i] = s;
-                m.gain[i]  = (i == k) ? 0.0f : inheritedGainFor (prevMap, s, e, 1.0f);
+                m.gain[i]  = (i == k) ? 0.0f : inheritedGainFor (prevMap, capture, s, e, 1.0f);
                 m.minLen   = std::min (m.minLen, e - s);
             }
         }

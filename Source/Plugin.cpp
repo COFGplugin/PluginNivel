@@ -517,6 +517,7 @@ public:
         lastCaptureIdx.store (-1);
         cuts.clear();
         locks.clear();
+        useful.clear();
         cutsDirty = false;
         undoStack.clear();
         redoStack.clear();
@@ -547,6 +548,7 @@ public:
         lastCaptureIdx.store (-1);
         cuts.clear();
         locks.clear();
+        useful.clear();
         cutsDirty = false;
         undoStack.clear();
         redoStack.clear();
@@ -606,10 +608,11 @@ public:
             float peak = 0.0f;
             for (int64_t j = s; j < e; ++j)
                 peak = std::max (peak, std::abs (capture[(size_t) j]));
-            if (isoEnabled && peak <= (float) isoThreshLin)
+            if (isoEnabled && peak <= (float) isoThreshLin && ! overlapsUseful (s, e))
             {
                 // ROJO: se atenua y queda BLOQUEADA (ya no vuelve aunque se
-                // cambie el umbral, la sensibilidad o se redivida).
+                // cambie el umbral, la sensibilidad o se redivida). Lo marcado
+                // como util ("Mantener") nunca entra aqui: se nivela normal.
                 if (isoAttenMode)
                 {
                     m.gain[k] = (float) isoAttenLin;
@@ -680,12 +683,13 @@ public:
             float peak = 0.0f;
             for (int64_t j = s; j < e; ++j)
                 peak = std::max (peak, std::abs (capture[(size_t) j]));
-            if (isoEnabled && peak <= (float) isoThreshLin && isoAttenMode)
+            const bool red = isoEnabled && peak <= (float) isoThreshLin && ! overlapsUseful (s, e);
+            if (red && isoAttenMode)
             {
                 m.gain[k] = (float) isoAttenLin;
                 newLocks.push_back ({ s, e, kOvAtten, m.gain[k] });
             }
-            else if (isoEnabled && peak <= (float) isoThreshLin)
+            else if (red)
                 m.gain[k] = 1.0f; // "Dejar igual"
             else
                 // Arriba del umbral: eso es trabajo de "Nivelar", no de "Aplicar".
@@ -734,6 +738,10 @@ public:
                 {
                     const int64_t s = oldMap.start[j];
                     const int64_t e = (j + 1 < oldMap.count) ? oldMap.start[j + 1] : oldMap.length;
+                    // Onda util ("Mantener"): no cuenta como aislada, asi su
+                    // linea queda libre para juntarse con la onda vecina.
+                    if (overlapsUseful (s, e))
+                        return false;
                     float peak = 0.0f;
                     for (int64_t t = s; t < e; ++t)
                         peak = std::max (peak, std::abs (capture[(size_t) t]));
@@ -839,6 +847,32 @@ public:
         cuts.erase (cuts.begin() + i);
         cutsDirty = true;
         ++revision;
+    }
+
+    // Franja de clic derecho: borra todas las lineas LIBRES dentro de [a, b]
+    // (una sola entrada de Deshacer). Las lineas que encierran secciones
+    // bloqueadas (atenuadas/eliminadas/Igual al anterior) NO se tocan aqui,
+    // para no perder una atenuacion por arrastrar de mas; esas solo se
+    // quitan una por una con clic derecho.
+    int removeCutsInRange (int64_t a, int64_t b)
+    {
+        if (b < a) std::swap (a, b);
+        std::vector<int64_t> keep;
+        int removed = 0;
+        for (const auto c : cuts)
+        {
+            if (c >= a && c <= b && ! isLockEdge (c))
+                ++removed;
+            else
+                keep.push_back (c);
+        }
+        if (removed == 0)
+            return 0;
+        pushUndo();
+        cuts = std::move (keep);
+        cutsDirty = true;
+        ++revision;
+        return removed;
     }
 
     void beginEdit() { pushUndo(); }
@@ -954,6 +988,28 @@ public:
         if (ranges.empty())
             return;
         pushUndo();
+        if (state == kOvKeep)
+        {
+            // "Mantener" = ONDA UTIL: se le quita la atenuacion/bloqueo (vuelve
+            // a sonar a 1.0 ya mismo) y sus lineas quedan LIBRES, para que
+            // redividir pueda juntarla con su vecina (p.ej. un golpe pequeno
+            // con el grande que lo acompana, y asi Nivelar respeta la
+            // dinamica entre los dos). Lo que si se recuerda es que es util:
+            // Nivelar/Aplicar nunca la vuelven a aislar/atenuar.
+            GainMap m = buildMapKeepingGains();
+            for (const auto& r : ranges)
+            {
+                removeLocksIn (r.first, r.second);
+                addUseful (r.first, r.second);
+                for (int i = 0; i < m.count; ++i)
+                    if (m.start[i] >= r.first && m.start[i] < r.second)
+                        m.gain[i] = 1.0f;
+            }
+            setGainMap (m, true);
+            cutsDirty = false;
+            ++revision;
+            return;
+        }
         bool allAlready = true;
         for (const auto& r : ranges)
         {
@@ -1035,6 +1091,7 @@ public:
         {
             std::fill (capture.begin() + r.first, capture.begin() + r.second, 0.0f);
             putLock ({ r.first, r.second, kOvErase, 0.0f });
+            removeUseful (r.first, r.second);
         }
         captureRev.fetch_add (1, std::memory_order_relaxed);
         setGainMap (buildMapKeepingGains(), analyzed.load());
@@ -1180,6 +1237,13 @@ public:
                    << (int) L.kind << ":" << juce::String ((double) L.gain, 9) << ";";
             state.setProperty ("locks", ls, nullptr);
         }
+        if (! useful.empty())
+        {
+            juce::String us;
+            for (const auto& u : useful)
+                us << juce::String ((juce::int64) u.first) << ":" << juce::String ((juce::int64) u.second) << ";";
+            state.setProperty ("useful", us, nullptr);
+        }
         // 'cstart'/'csr' hacen falta para restaurar la POSICION y la
         // frecuencia de muestreo de cualquier captura guardada, CON o SIN
         // mapa de ganancias todavia (p.ej. una captura recien hecha, antes
@@ -1300,6 +1364,7 @@ public:
             hasStart.store (false);
             cuts.clear();
             locks.clear();
+            useful.clear();
             undoStack.clear();
             redoStack.clear();
             setGainMap (GainMap(), false);
@@ -1342,6 +1407,7 @@ public:
         // Secciones bloqueadas (atenuadas/eliminadas/forzadas): se guardan con
         // el proyecto y se restauran tal cual.
         locks.clear();
+        useful.clear();
         for (const auto& tok : juce::StringArray::fromTokens (vt.getProperty ("locks").toString(), ";", ""))
         {
             const auto f = juce::StringArray::fromTokens (tok, ":", "");
@@ -1352,8 +1418,18 @@ public:
             L.e    = (int64_t) f[1].getLargeIntValue();
             L.kind = (int8_t) f[2].getIntValue();
             L.gain = (float) f[3].getDoubleValue();
-            if (L.e > L.s && L.kind >= kOvFollowPrev && L.kind <= kOvErase)
+            if (L.e <= L.s || L.kind < kOvFollowPrev || L.kind > kOvErase)
+                continue;
+            if (L.kind == kOvKeep)
+                addUseful (L.s, L.e); // "Mantener" guardado como bloqueo (version anterior): ahora es onda util, sin lineas fijas
+            else
                 putLock (L);
+        }
+        for (const auto& tok : juce::StringArray::fromTokens (vt.getProperty ("useful").toString(), ";", ""))
+        {
+            const auto f = juce::StringArray::fromTokens (tok, ":", "");
+            if (f.size() == 2)
+                addUseful ((int64_t) f[0].getLargeIntValue(), (int64_t) f[1].getLargeIntValue());
         }
         // Proyectos guardados ANTES de que existieran los bloqueos: se
         // reconocen las secciones que ya estaban eliminadas (ganancia 0) o
@@ -1433,6 +1509,7 @@ private:
     {
         std::vector<int64_t> cuts;
         std::vector<Lock>    locks;
+        std::vector<std::pair<int64_t, int64_t>> useful;
         GainMap map;
         bool analyzed = false;
         bool dirty = false;
@@ -1446,6 +1523,7 @@ private:
         Snapshot s;
         s.cuts      = cuts;
         s.locks     = locks;
+        s.useful    = useful;
         s.map       = getGainMapCopy();
         s.analyzed  = analyzed.load();
         s.dirty     = cutsDirty;
@@ -1477,8 +1555,9 @@ private:
 
     void restoreSnapshot (const Snapshot& s)
     {
-        cuts  = s.cuts;
-        locks = s.locks;
+        cuts   = s.cuts;
+        locks  = s.locks;
+        useful = s.useful;
         setGainMap (s.map, s.analyzed);
         cutsDirty = s.dirty;
         bool touched = false;
@@ -1570,6 +1649,42 @@ private:
         locks.erase (std::remove_if (locks.begin(), locks.end(),
                                      [] (const Lock& L) { return L.e <= L.s; }),
                      locks.end());
+    }
+    // Rangos marcados como ONDA UTIL ("Mantener"): no fijan lineas, solo
+    // impiden que Nivelar/Aplicar los aislen/atenuen.
+    bool overlapsUseful (int64_t s, int64_t e) const
+    {
+        for (const auto& u : useful)
+            if (u.first < e && s < u.second)
+                return true;
+        return false;
+    }
+    void addUseful (int64_t s, int64_t e)
+    {
+        if (e <= s)
+            return;
+        useful.push_back ({ s, e });
+        std::sort (useful.begin(), useful.end());
+        std::vector<std::pair<int64_t, int64_t>> merged;
+        for (const auto& u : useful)
+        {
+            if (! merged.empty() && u.first <= merged.back().second)
+                merged.back().second = std::max (merged.back().second, u.second);
+            else
+                merged.push_back (u);
+        }
+        useful = std::move (merged);
+    }
+    void removeUseful (int64_t s, int64_t e)
+    {
+        std::vector<std::pair<int64_t, int64_t>> out;
+        for (const auto& u : useful)
+        {
+            if (u.second <= s || u.first >= e) { out.push_back (u); continue; }
+            if (u.first < s)  out.push_back ({ u.first, s });
+            if (u.second > e) out.push_back ({ e, u.second });
+        }
+        useful = std::move (out);
     }
     // Ajusta al cruce por cero solo los cortes LIBRES (no los bordes de bloqueos).
     void snapFreeCuts()
@@ -1761,6 +1876,7 @@ private:
     std::vector<float> capture;
     std::vector<int64_t> cuts;
     std::vector<Lock> locks; // secciones bloqueadas (ver struct Lock), ordenadas y sin encimarse
+    std::vector<std::pair<int64_t, int64_t>> useful; // "Mantener": onda util, nunca se aisla (sin lineas fijas)
     bool cutsDirty = false;
     std::vector<Snapshot> undoStack, redoStack;
     std::atomic<bool>     capturing { false };
@@ -1983,6 +2099,15 @@ public:
             if (proc.isIsolationEnabled())
                 drawIsolationOverlay (g, area, b);
         }
+        if (bandActive && std::abs (bandX1 - bandX0) >= 4.0f)
+        {
+            const juce::Rectangle<float> band (std::min (bandX0, bandX1), (float) area.getY(),
+                                               std::abs (bandX1 - bandX0), (float) area.getHeight());
+            g.setColour (juce::Colour (0xffff8c42).withAlpha (0.15f));
+            g.fillRect (band);
+            g.setColour (juce::Colour (0xffff8c42).withAlpha (0.8f));
+            g.drawRect (band, 1.0f);
+        }
         const int64_t ph = proc.getPlayheadIndex();
         if (ph != kNoPlayhead)
         {
@@ -2031,13 +2156,19 @@ public:
         cacheDirty = true;
         updateScrollBar();
     }
-    // MOUSE INTACTO - NO SE TOCA
+    // MOUSE: lo de siempre (arrastrar lineas, desplazar la vista, regla =
+    // cursor, doble clic = linea nueva, clic derecho = borrar una linea), mas:
+    //  - clic normal (sin Alt, sin arrastrar) en la onda: quita TODAS las
+    //    secciones elegidas con Alt+clic;
+    //  - clic derecho SOSTENIDO y arrastrado: franja que borra todas las
+    //    lineas libres que queden dentro al soltar.
     void mouseDown (const juce::MouseEvent& e) override
     {
         lastDragX = e.x;
         dragCut = -1;
         dragPushed = false;
         draggingCursor = false;
+        bandActive = false;
         if (proc.getCaptureLength() <= 0 || ! proc.isBufferValid())
             return;
         // Modo aislamiento: Alt+click selecciona una seccion para forzar su estado
@@ -2086,14 +2217,23 @@ public:
         const int k = findCutNear ((float) e.x);
         if (e.mods.isPopupMenu())
         {
-            if (k >= 0)
-                proc.removeCut (k);
+            // Se decide al SOLTAR: sin arrastrar = borra esta linea (como
+            // siempre); arrastrando = franja de borrado de varias lineas.
+            bandActive = true;
+            bandX0 = bandX1 = (float) e.x;
+            bandCut = k;
             return;
         }
         dragCut = k;
     }
     void mouseDrag (const juce::MouseEvent& e) override
     {
+        if (bandActive)
+        {
+            bandX1 = (float) juce::jlimit (0, getWidth(), e.x);
+            repaint();
+            return;
+        }
         if (e.mods.isPopupMenu())
             return;
         if (draggingCursor)
@@ -2118,10 +2258,34 @@ public:
             clampView();
         }
     }
-    void mouseUp (const juce::MouseEvent&) override
+    void mouseUp (const juce::MouseEvent& e) override
     {
+        if (bandActive)
+        {
+            bandActive = false;
+            if (std::abs (bandX1 - bandX0) >= 4.0f)
+            {
+                const auto a = (int64_t) xToSample (std::min (bandX0, bandX1));
+                const auto b = (int64_t) xToSample (std::max (bandX0, bandX1));
+                proc.removeCutsInRange (a, b);
+            }
+            else if (bandCut >= 0)
+            {
+                proc.removeCut (bandCut);
+            }
+            bandCut = -1;
+            repaint();
+            return;
+        }
         if (dragCut >= 0 && dragPushed)
             proc.snapCut (dragCut);
+        // Clic normal sin arrastrar sobre la onda: quita la seleccion (Alt+clic).
+        if (! e.mods.isAltDown() && ! draggingCursor && ! e.mouseWasDraggedSinceMouseDown()
+            && e.y >= kRulerH && ! selAnchors.empty())
+        {
+            selAnchors.clear();
+            repaint();
+        }
         dragCut = -1;
         dragPushed = false;
         draggingCursor = false;
@@ -2403,6 +2567,9 @@ private:
     bool draggingCursor = false;
     int64_t cursorIdx = -1;
     std::vector<int64_t> selAnchors; // secciones elegidas (Alt+click), como posiciones en el audio
+    bool  bandActive = false;        // clic derecho sostenido: franja para borrar varias lineas
+    float bandX0 = 0.0f, bandX1 = 0.0f;
+    int   bandCut = -1;
     uint32_t lastRev = 0xffffffffu;
     int64_t  lastLen = -1;
     float    lastFade = -1.0f;

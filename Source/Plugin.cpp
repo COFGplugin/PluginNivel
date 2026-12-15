@@ -1047,9 +1047,19 @@ public:
                   << juce::String ((double) m.gain[k], 9) << ";";
             state.setProperty ("gmap",     s, nullptr);
             state.setProperty ("glen",     (juce::int64) m.length, nullptr);
-            state.setProperty ("cstart",   (juce::int64) captureStartHost.load(), nullptr);
-            state.setProperty ("csr",      captureSR.load(), nullptr);
             state.setProperty ("analyzed", analyzed.load(), nullptr);
+        }
+        // 'cstart'/'csr' hacen falta para restaurar la POSICION y la
+        // frecuencia de muestreo de cualquier captura guardada, CON o SIN
+        // mapa de ganancias todavia (p.ej. una captura recien hecha, antes
+        // de darle "Nivelar"). Antes solo se guardaban junto con el mapa de
+        // ganancias, asi que una captura sin analizar los perdia al
+        // recargar el proyecto -- ver el comentario en setStateInformation().
+        const int64_t lenForMeta = captureLen.load();
+        if (bufferValid.load() && lenForMeta > 0)
+        {
+            state.setProperty ("cstart", (juce::int64) captureStartHost.load(), nullptr);
+            state.setProperty ("csr",    captureSR.load(), nullptr);
         }
         // Audio crudo capturado: se guarda comprimido junto con el proyecto.
         // Sin esto, cerrar y reabrir la sesion del DAW (o simplemente recargar
@@ -1099,73 +1109,110 @@ public:
         captureArmed.store (false);
         punchArmed.store (false);
         bufferValid.store (false);
+
+        // IMPORTANTE: de aqui en adelante SIEMPRE se deja el procesador en un
+        // estado interno consistente (bufferValid/captureLen/cuts entre si),
+        // incluso si no hay nada que restaurar. ANTES, si el proyecto todavia
+        // no tenia un mapa de ganancias (p.ej. una captura recien hecha, sin
+        // haberle dado "Nivelar" aun), la funcion se salia aqui mismo sin
+        // restaurar el audio crudo NI resetear 'captureLen' -- quedaba
+        // bufferValid=false pero captureLen con el valor VIEJO (>0). Eso
+        // hacia que el siguiente "Capturar Audio" tomara la rama de reseteo
+        // total de startCapture() (que solo "continua" si bufferValid Y
+        // captureLen>0), borrando de verdad una captura que en realidad
+        // seguia intacta en memoria. Ahora el audio crudo se restaura
+        // independientemente de si ya se habia analizado o no.
         const juce::String s = vt.getProperty ("gmap").toString();
-        if (s.isEmpty())
-            return;
         GainMap m;
-        m.length = (int64_t) (juce::int64) vt.getProperty ("glen", 0);
-        for (const auto& tok : juce::StringArray::fromTokens (s, ";", ""))
+        bool haveMap = false;
+        if (s.isNotEmpty())
         {
-            const auto kv = juce::StringArray::fromTokens (tok, ":", "");
-            if (kv.size() == 2 && m.count < kMaxSections)
+            m.length = (int64_t) (juce::int64) vt.getProperty ("glen", 0);
+            for (const auto& tok : juce::StringArray::fromTokens (s, ";", ""))
             {
-                m.start[m.count] = (int64_t) kv[0].getLargeIntValue();
-                m.gain[m.count]  = (float) kv[1].getDoubleValue();
-                ++m.count;
+                const auto kv = juce::StringArray::fromTokens (tok, ":", "");
+                if (kv.size() == 2 && m.count < kMaxSections)
+                {
+                    m.start[m.count] = (int64_t) kv[0].getLargeIntValue();
+                    m.gain[m.count]  = (float) kv[1].getDoubleValue();
+                    ++m.count;
+                }
+            }
+            if (m.count > 0 && m.length > 0)
+            {
+                m.minLen = m.length;
+                for (int k = 0; k < m.count; ++k)
+                {
+                    const int64_t e = (k + 1 < m.count) ? m.start[k + 1] : m.length;
+                    m.minLen = std::min (m.minLen, e - m.start[k]);
+                }
+                haveMap = true;
             }
         }
-        if (m.count <= 0 || m.length <= 0)
-            return;
-        m.minLen = m.length;
-        for (int k = 0; k < m.count; ++k)
+
+        const int64_t rawLen = (int64_t) (juce::int64) vt.getProperty ("rawAudioLen", 0);
+        const bool haveRawProp = vt.hasProperty ("rawAudio") && rawLen > 0 && rawLen <= (int64_t) capture.size();
+
+        if (! haveMap && ! haveRawProp)
         {
-            const int64_t e = (k + 1 < m.count) ? m.start[k + 1] : m.length;
-            m.minLen = std::min (m.minLen, e - m.start[k]);
+            // Nada que restaurar (proyecto nuevo, o sin ninguna captura
+            // previa): dejar todo en blanco, de forma consistente.
+            captureLen.store (0);
+            hasStart.store (false);
+            cuts.clear();
+            sectionOverride.assign (1, kOvAuto);
+            undoStack.clear();
+            redoStack.clear();
+            setGainMap (GainMap(), false);
+            cutsDirty = false;
+            captureSR.store (0.0);
+            ++revision;
+            return;
         }
-        captureLen.store (m.length);
+
+        captureLen.store (haveMap ? m.length : rawLen);
         captureStartHost.store ((int64_t) (juce::int64) vt.getProperty ("cstart", 0));
         hasStart.store (true);
         captureSR.store ((double) vt.getProperty ("csr", 0.0));
         cuts.clear();
-        for (int k = 1; k < m.count; ++k)
-            cuts.push_back (m.start[k]);
+        if (haveMap)
+            for (int k = 1; k < m.count; ++k)
+                cuts.push_back (m.start[k]);
         sectionOverride.assign (cuts.size() + 1, kOvAuto); // los forzados puntuales no se guardan, por simplicidad
         undoStack.clear();
         redoStack.clear();
-        setGainMap (m, (bool) vt.getProperty ("analyzed", true));
+        setGainMap (haveMap ? m : GainMap(), haveMap && (bool) vt.getProperty ("analyzed", true));
         cutsDirty = false;
 
         // Audio crudo: si quedo guardado en el proyecto, se restaura aqui y la
         // captura vuelve a quedar lista para usarse de inmediato - sin esto,
         // tocaba recapturar todo desde cero cada vez que se reabria el
-        // proyecto o se recargaba el plugin, aunque los cortes/ganancias
-        // sobrevivieran.
-        if (vt.hasProperty ("rawAudio"))
+        // proyecto o se recargaba el plugin. Esto pasa SIEMPRE que haya
+        // audio guardado, haya o no mapa de ganancias todavia (ver nota de
+        // arriba: una captura recien hecha y aun sin "Nivelar" tambien debe
+        // sobrevivir a un setStateInformation()).
+        if (haveRawProp)
         {
             const auto blobVar = vt.getProperty ("rawAudio");
             if (const auto* mb = blobVar.getBinaryData())
             {
-                const int64_t rawLen = (int64_t) (juce::int64) vt.getProperty ("rawAudioLen", 0);
-                if (rawLen > 0 && rawLen <= (int64_t) capture.size())
+                juce::MemoryInputStream mi (*mb, false);
+                juce::GZIPDecompressorInputStream gz (mi);
+                const size_t bytesExpected = (size_t) rawLen * sizeof (float);
+                const size_t bytesRead = (size_t) gz.read (capture.data(), (int) bytesExpected);
+                if (bytesRead == bytesExpected)
                 {
-                    juce::MemoryInputStream mi (*mb, false);
-                    juce::GZIPDecompressorInputStream gz (mi);
-                    const size_t bytesExpected = (size_t) rawLen * sizeof (float);
-                    const size_t bytesRead = (size_t) gz.read (capture.data(), (int) bytesExpected);
-                    if (bytesRead == bytesExpected)
-                    {
-                        captureLen.store (rawLen);
-                        bufferValid.store (true);
-                        // El bloque comprimido que acabamos de leer es valido
-                        // para esta misma captura: lo dejamos como cache para
-                        // no tener que comprimir de nuevo en el primer
-                        // getStateInformation() que llegue despues de cargar.
-                        captureRev.fetch_add (1, std::memory_order_acq_rel);
-                        cachedCompressedAudio.setSize (0);
-                        cachedCompressedAudio.append (mb->getData(), mb->getSize());
-                        cachedCompressedForLen = rawLen;
-                        cachedCompressedForRev = captureRev.load (std::memory_order_acquire);
-                    }
+                    captureLen.store (rawLen);
+                    bufferValid.store (true);
+                    // El bloque comprimido que acabamos de leer es valido
+                    // para esta misma captura: lo dejamos como cache para
+                    // no tener que comprimir de nuevo en el primer
+                    // getStateInformation() que llegue despues de cargar.
+                    captureRev.fetch_add (1, std::memory_order_acq_rel);
+                    cachedCompressedAudio.setSize (0);
+                    cachedCompressedAudio.append (mb->getData(), mb->getSize());
+                    cachedCompressedForLen = rawLen;
+                    cachedCompressedForRev = captureRev.load (std::memory_order_acquire);
                 }
             }
         }
